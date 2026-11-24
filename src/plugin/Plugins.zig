@@ -250,7 +250,7 @@ pub fn load(self: *Plugins, entry: abi.InitFn, library: ?Library, manifest: ?*co
     Work.hosted = outer;
     self.initializing.store(null, .release);
     if (status != .ok) {
-        Log.named(.warn, loaded.category(), "Failed to initialize ({t}); not loaded", .{status});
+        Log.named(.warn, loaded.category(), "Not loaded: its init returned {t}", .{status});
         return error.PluginInitFailed;
     }
     errdefer shutdown(loaded);

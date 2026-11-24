@@ -281,7 +281,11 @@ pub fn entry(comptime Plugin: type) abi.InitFn {
                 const status = raw.set_description(raw.context, .of(Plugin.description));
                 if (status != .ok) return status;
             }
-            Plugin.init(.{ .raw = raw }) catch return .failed;
+            const host: Host = .{ .raw = raw };
+            Plugin.init(host) catch |err| {
+                host.log(.err, "Initialization failed: {t}", .{err});
+                return .failed;
+            };
             return .ok;
         }
 

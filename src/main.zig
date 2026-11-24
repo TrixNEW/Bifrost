@@ -87,7 +87,8 @@ pub fn main(init: std.process.Init) !void {
     for (disabled[0..config.disabled_count], 0..) |*name, i| name.* = config.disabledPlugin(i);
     bifrost.Plugins.Package.discover(&plugins, init.io, config.pluginsDir(), disabled[0..config.disabled_count]) catch |err| {
         log.err("Can't load plugins from {s}: {t}", .{ config.pluginsDir(), err });
-        return error.PluginLoadFailed;
+        plugins.unload();
+        std.process.exit(1);
     };
 
     const workers = bifrost.Workers.create(init.gpa, rt.io(), config, .{
@@ -100,6 +101,7 @@ pub fn main(init: std.process.Init) !void {
         .console = console,
     }) catch |err| {
         net_log.err("Can't listen on {f}: {t}{s}", .{ config.bind, err, if (err == error.AddressInUse) " (is another server using the port?)" else "" });
+        plugins.unload();
         std.process.exit(1);
     };
     defer workers.destroy();

@@ -42,7 +42,7 @@ pub fn main(init: std.process.Init) !void {
 
     // Reloaded on the runtime's tasks, so they use its io
     var keys: ?bifrost.Keys = if (config.keysFile()) |keys_path| bifrost.Keys.load(init.gpa, rt.io(), keys_path) catch |err|
-        fatal("can't load auth keys {s}: {t}", .{ keys_path, err }) else null;
+        fatal("Can't load auth keys {s}: {t}", .{ keys_path, err }) else null;
     defer if (keys) |*set| set.deinit();
     if (keys) |*set| set.refresh_s = @as(u64, config.keys_refresh_hours) * std.time.s_per_hour;
     const auth: bifrost.Auth = switch (config.auth) {
@@ -53,24 +53,27 @@ pub fn main(init: std.process.Init) !void {
     const proxy_key = switch (config.session_mode) {
         .passthrough => null,
         .managed => bifrost.loadProxyKey(init.io, config.proxyKeyFile().?) catch |err|
-            fatal("can't load proxy key {s}: {t}", .{ config.proxyKeyFile().?, err }),
+            fatal("Can't load proxy key {s}: {t}", .{ config.proxyKeyFile().?, err }),
     };
     if (config.auth == .off) config_log.warn("Auth is off: logins aren't verified, and NetherNet has no Minecraft encryption, so a captured login can be replayed", .{});
 
     // Players confirm this key once, so it has to survive restarts
     const identity = bifrost.loadIdentity(init.io, init.gpa, config.identityFile()) catch |err|
-        fatal("can't load NetherNet identity {s}: {t}", .{ config.identityFile(), err });
+        fatal("Can't load NetherNet identity {s}: {t}", .{ config.identityFile(), err });
     for ([_]?[]const u8{ config.proxyKeyFile(), config.identityFile() }) |key_file| {
         const path = key_file orelse continue;
         if (bifrost.exposedKeyMode(init.io, path)) |mode|
             config_log.warn("{s} has mode {o:0>3}, so other accounts can read this private key; run chmod 600 {s}", .{ path, mode, path });
     }
-    if (config.auth == .verify)
-        config_log.info("Backends must trust proxy key {s}", .{&bifrost.proxyKeyText(proxy_key orelse identity)})
-    else
-        config_log.debug("Backends see a throwaway proxy key while auth is off", .{});
+    if (config.auth == .verify) {
+        const key = bifrost.proxyKeyText(proxy_key orelse identity);
+        var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(&key, &digest, .{});
+        config_log.info("Proxy key fingerprint {x}; backends must trust it (full key at debug level)", .{digest[0..8]});
+        config_log.debug("Proxy key {s}", .{&key});
+    } else config_log.debug("Backends see a throwaway proxy key while auth is off", .{});
     if (config.native_threads != 0) bifrost.setNativeThreads(config.native_threads) catch |err|
-        fatal("can't use {d} NetherNet threads: {t}", .{ config.native_threads, err });
+        fatal("Can't use {d} NetherNet threads: {t}", .{ config.native_threads, err });
 
     var plugins: bifrost.Plugins = try .init(init.gpa, config.backends(), .{
         .workers = config.workers,
@@ -83,7 +86,7 @@ pub fn main(init: std.process.Init) !void {
     var disabled: [bifrost.Config.max_disabled_plugins][]const u8 = undefined;
     for (disabled[0..config.disabled_count], 0..) |*name, i| name.* = config.disabledPlugin(i);
     bifrost.Plugins.Package.discover(&plugins, init.io, config.pluginsDir(), disabled[0..config.disabled_count]) catch |err| {
-        log.err("can't load plugins from {s}: {t}", .{ config.pluginsDir(), err });
+        log.err("Can't load plugins from {s}: {t}", .{ config.pluginsDir(), err });
         return error.PluginLoadFailed;
     };
 
@@ -96,7 +99,7 @@ pub fn main(init: std.process.Init) !void {
         .verify_signaling = true,
         .console = console,
     }) catch |err| {
-        net_log.err("can't listen on {f}: {t}{s}", .{ config.bind, err, if (err == error.AddressInUse) " (is another server using the port?)" else "" });
+        net_log.err("Can't listen on {f}: {t}{s}", .{ config.bind, err, if (err == error.AddressInUse) " (is another server using the port?)" else "" });
         std.process.exit(1);
     };
     defer workers.destroy();
@@ -130,10 +133,10 @@ fn loadConfig(init: std.process.Init) bifrost.Config {
         error.FileNotFound => {
             config_log.info("No {s}, using the built-in defaults", .{config_path});
             return bifrost.parseConfig(init.gpa, @embedFile("default_config"), &diag) catch |default_err|
-                fatal("built-in config is invalid: {t}", .{default_err});
+                fatal("Built-in config is invalid: {t}", .{default_err});
         },
         error.InvalidSyntax, error.InvalidConfig => fatal("{s} is invalid: {f}", .{ config_path, diag }),
-        else => fatal("can't read {s}: {t}", .{ config_path, err }),
+        else => fatal("Can't read {s}: {t}", .{ config_path, err }),
     };
     config_log.info("Loaded {s} ({d} backend{s}, {t} sessions, auth {t})", .{ config_path, config.backends().len, plural(config.backends().len), config.session_mode, config.auth });
     return config;

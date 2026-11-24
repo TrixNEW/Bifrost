@@ -12,7 +12,7 @@ Bifrost reaches every backend over NetherNet, the same way a player does. A back
 3. **A way to trust the proxy.** Bifrost proves its own key when it dials (`[nethernet] identity_file`, a
    self-signed ES384 identity in the SDP). It can't prove the player's key, because that needs the player's private
    key. So:
-   - in **managed** mode Bifrost dials with the proxy key (`[session] proxy_key_file`, logged at startup) and
+   - in **managed** mode Bifrost dials with the proxy key (`[session] proxy_key_file`, whose fingerprint is logged at startup) and
      re-signs the Login with it, and the backend must accept that key as an issuer;
    - in **passthrough** mode the backend gets the player's own Login and must skip comparing its key with the
      NetherNet identity for connections from Bifrost's key. Bifrost has already made that comparison itself.
@@ -39,8 +39,9 @@ use Bedrock protocol 2225 (1.26.60) and Bedwire 0.8.0 on both sides. Bifrost use
 and Quark's ext-bedwire 0.5.6 uses 1.11.1. The patch difference is a Linux listener mode fix for I/O
 runtimes such as Bifrost's, while ext-bedwire uses threaded I/O.
 
-Since Quark `acad4380b` (branch `v6.0.0`) it can trust Bifrost. Copy the key Bifrost logs at startup
-("backends must trust proxy key ...") into `server.toml`:
+Since Quark `acad4380b` (branch `v6.0.0`) it can trust Bifrost. Startup logs the key's fingerprint at info and
+the full key at debug ("Proxy key MHYw..."), so run once with `[logging] level = "debug"` and copy the key into
+`server.toml`:
 
 ```toml
 [network]

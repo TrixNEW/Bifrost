@@ -7,7 +7,7 @@ const Work = @import("Work.zig");
 const injection = @import("injection.zig");
 const clock = @import("../clock.zig");
 
-const log = @import("../log.zig").scoped(.plugin);
+const Log = @import("../log.zig");
 const Loaded = Plugins.Loaded;
 const max_command_len = Plugins.max_command_len;
 const max_description_len = Plugins.max_description_len;
@@ -87,15 +87,15 @@ fn hostLog(context: *anyopaque, level: abi.LogLevel, message: abi.Str) callconv(
     const loaded = from(context);
     const now_ns = clock.ns(std.Options.debug_io);
     const dropped = loaded.admitLog(@truncate(now_ns / std.time.ns_per_s)) orelse return;
-    const text = message.slice();
-    const name = if (loaded.ready.load(.acquire)) loaded.label() else "A loading plugin";
-    if (dropped != 0) log.warn("{s} logged more than {d} lines a second; {d} were dropped", .{ name, Plugins.max_log_lines_per_second, dropped });
-    switch (level) {
-        .err => log.err("{s}: {s}", .{ name, text }),
-        .warn => log.warn("{s}: {s}", .{ name, text }),
-        .info => log.info("{s}: {s}", .{ name, text }),
-        else => log.debug("{s}: {s}", .{ name, text }),
-    }
+    const name = loaded.category();
+    if (dropped != 0) Log.named(.warn, name, "Dropped {d} lines logged past the limit of {d} a second", .{ dropped, Plugins.max_log_lines_per_second });
+    const ours: Log.Level = switch (level) {
+        .err => .err,
+        .warn => .warn,
+        .info => .info,
+        else => .debug,
+    };
+    Log.named(ours, name, "{s}", .{message.slice()});
 }
 
 fn hostSubscribe(context: *anyopaque, kind: abi.EventKind, callback: ?abi.EventFn, user: ?*anyopaque) callconv(.c) abi.Status {
@@ -181,7 +181,7 @@ fn registerCommand(loaded: *Loaded, info: *const abi.CommandInfo) abi.Status {
     for (owner.pending_commands.items) |*other| if (std.mem.eql(u8, other.name[0..other.len], lower)) return .invalid_argument;
     owner.pending_commands.append(owner.gpa, item) catch return .failed;
     if (info.permission != .any and owner.options.operators.len == 0)
-        log.warn("{s}'s /{s} is for operators, and [commands] operators lists none, so nobody can run it", .{ loaded.label(), lower });
+        Log.named(.warn, loaded.category(), "No operators configured; /{s} is unavailable until [commands] operators lists one", .{lower});
     return .ok;
 }
 

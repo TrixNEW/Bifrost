@@ -170,6 +170,14 @@ fn write(comptime level: Level, comptime scope: @EnumLiteral(), comptime format:
     emit(level, comptime category(scope), render(&buffer, format, args), comptime answers(level, scope));
 }
 
+/// Logs under a runtime name, such as a plugin's, padded like the scope categories.
+pub fn named(level: Level, name: []const u8, comptime format: []const u8, args: anytype) void {
+    if (!enabled(level)) return;
+    var label: [64]u8 = undefined;
+    var buffer: [max_message_len]u8 = undefined;
+    emit(level, std.fmt.bufPrint(&label, "{s:<10}", .{name}) catch name, render(&buffer, format, args), false);
+}
+
 fn category(comptime scope: @EnumLiteral()) []const u8 {
     const name = comptime switch (scope) {
         .default => "Bifrost",

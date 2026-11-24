@@ -6,7 +6,7 @@ const trace = @import("../trace.zig");
 const clock = @import("../clock.zig");
 pub const Decoded = @import("Decoded.zig");
 
-const log = @import("../log.zig").scoped(.plugin);
+const Log = @import("../log.zig");
 
 pub const id_count = 1024;
 pub const max_replacement = 128 * 1024;
@@ -317,7 +317,7 @@ pub fn warnSlow(metrics: *Metrics, name: []const u8, elapsed_ns: u64, io: std.Io
     const at = clock.ns(io);
     if (metrics.last_warning_ns != 0 and at -| metrics.last_warning_ns < slow_warning_interval_ns) return;
     metrics.last_warning_ns = at;
-    log.warn("{s} took {d}us " ++ what, .{ name, elapsed_ns / std.time.ns_per_us } ++ args);
+    Log.named(.warn, name, "Slow callback: {d}us " ++ what, .{elapsed_ns / std.time.ns_per_us} ++ args);
 }
 
 const testing = std.testing;

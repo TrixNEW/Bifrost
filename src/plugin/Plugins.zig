@@ -15,7 +15,8 @@ const Notify = @import("../net/Notify.zig");
 const clock = @import("../clock.zig");
 
 const Plugins = @This();
-const log = @import("../log.zig").scoped(.plugin);
+const Log = @import("../log.zig");
+const log = Log.scoped(.plugin);
 
 pub const max_name_len = 64;
 pub const max_version_len = 64;
@@ -119,11 +120,18 @@ pub const Loaded = struct {
     outstanding: std.atomic.Value(u32) = .init(0),
     quota: Work.Quota = .{},
     ready: std.atomic.Value(bool) = .init(false),
+    // Set before init when a manifest names the plugin, so its init-time lines carry that name
+    identified: bool = false,
     // The second it counts in, high half, and its lines so far
     log_window: std.atomic.Value(u64) = .init(0),
 
     pub fn label(self: *const Loaded) []const u8 {
         return self.metadata.name();
+    }
+
+    /// The name for lines the plugin logs, which is generic only while an unnamed plugin initializes.
+    pub fn category(self: *const Loaded) []const u8 {
+        return if (self.identified or self.ready.load(.acquire)) self.metadata.name() else "Plugin";
     }
 
     /// Null drops the line. Otherwise how many lines the last busy second dropped, to report them.
@@ -220,6 +228,11 @@ pub fn load(self: *Plugins, entry: abi.InitFn, library: ?Library, manifest: ?*co
         loaded.metadata.package = try self.gpa.dupe(u8, expected.package);
         loaded.plugin.name = .of(expected.name());
         loaded.plugin.plugin_version = .of(expected.version());
+        loaded.metadata.name_buffer = expected.name_buffer;
+        loaded.metadata.name_len = expected.name_len;
+        loaded.metadata.version_buffer = expected.version_buffer;
+        loaded.metadata.version_len = expected.version_len;
+        loaded.identified = true;
     }
     errdefer self.gpa.free(loaded.metadata.package);
 
@@ -237,14 +250,14 @@ pub fn load(self: *Plugins, entry: abi.InitFn, library: ?Library, manifest: ?*co
     Work.hosted = outer;
     self.initializing.store(null, .release);
     if (status != .ok) {
-        log.warn("{s} failed to start: its init returned {t}", .{ if (manifest) |m| m.name() else "A plugin", status });
+        Log.named(.warn, loaded.category(), "Failed to initialize ({t}); not loaded", .{status});
         return error.PluginInitFailed;
     }
     errdefer shutdown(loaded);
 
     const plugin = &loaded.plugin;
     if (plugin.abi_version != abi.version or plugin.struct_size < @sizeOf(abi.Plugin)) {
-        log.warn("{s} targets plugin ABI {d}, Bifrost has {d}; rebuild it against this release", .{ if (manifest) |m| m.name() else "A plugin", plugin.abi_version, abi.version });
+        Log.named(.warn, loaded.category(), "Built for plugin ABI {d}, but Bifrost uses {d}; rebuild it against this release", .{ plugin.abi_version, abi.version });
         return error.IncompatiblePlugin;
     }
     const meta = &loaded.metadata;
@@ -266,13 +279,15 @@ pub fn load(self: *Plugins, entry: abi.InitFn, library: ?Library, manifest: ?*co
         log.warn("Refused {s}: a plugin with that name is already loaded", .{plugin_name});
         return error.DuplicatePlugin;
     }
-    @memcpy(meta.name_buffer[0..plugin_name.len], plugin_name);
-    meta.name_len = @intCast(plugin_name.len);
-    @memcpy(meta.version_buffer[0..version.len], version);
-    meta.version_len = @intCast(version.len);
+    // A manifest already named it, and its own threads may be reading the name
     if (manifest) |expected| {
         meta.description_buffer = expected.description_buffer;
         meta.description_len = expected.description_len;
+    } else {
+        @memcpy(meta.name_buffer[0..plugin_name.len], plugin_name);
+        meta.name_len = @intCast(plugin_name.len);
+        @memcpy(meta.version_buffer[0..version.len], version);
+        meta.version_len = @intCast(version.len);
     }
     const unsupported = @as(u64, @bitCast(plugin.capabilities)) & ~@as(u64, @bitCast(abi.Capabilities.supported));
     if (unsupported != 0) {
@@ -280,8 +295,14 @@ pub fn load(self: *Plugins, entry: abi.InitFn, library: ?Library, manifest: ?*co
         return error.UnsupportedCapability;
     }
     const caps = plugin.capabilities;
-    if (caps.admission and self.admission != null) return error.DuplicateAdmission;
-    if (caps.admission and !caps.events) return error.UndeclaredCapability;
+    if (caps.admission and self.admission != null) {
+        log.warn("Refused {s}: {s} already owns login admission", .{ loaded.label(), self.admission.?.label() });
+        return error.DuplicateAdmission;
+    }
+    if (caps.admission and !caps.events) {
+        log.warn("Refused {s}: ADMISSION needs EVENTS declared too", .{loaded.label()});
+        return error.UndeclaredCapability;
+    }
     const undeclared: ?[]const u8 = if (self.pending.items.len != 0 and !caps.events)
         "EVENTS"
     else if (self.pending_packets.items.len != 0 and !caps.packets)
@@ -321,8 +342,8 @@ pub fn load(self: *Plugins, entry: abi.InitFn, library: ?Library, manifest: ?*co
     if (plugin.capabilities.entities) self.tracking.entities = true;
     if (caps.admission) self.admission = loaded;
     loaded.ready.store(true, .release);
-    log.info("Loaded {s} {s}", .{ meta.name(), meta.version() });
-    if (meta.package.len != 0) log.debug("{s} is {s}: {s}", .{ meta.name(), meta.package, meta.description() });
+    Log.named(.info, meta.name(), "Loaded v{s}", .{meta.version()});
+    if (meta.package.len != 0) Log.named(.debug, meta.name(), "Loaded from {s}", .{meta.package});
 }
 
 pub fn metadata(self: *const Plugins, index: usize) *const Metadata {
@@ -2138,6 +2159,30 @@ test "a packaged plugin must match its manifest, which supplies its description 
     try testing.expectError(error.DuplicatePlugin, plugins.add(Meta.init, null));
     try testing.expectEqual(@as(usize, 1), plugins.loaded.items.len);
     try testing.expectEqual(@as(usize, 3), Probe.shutdown_count);
+}
+
+test "a plugin's lines carry its name while it initializes" {
+    const Named = struct {
+        var seen: [max_name_len]u8 = undefined;
+        var seen_len: usize = 0;
+
+        fn init(host: *const abi.Host, plugin: *abi.Plugin) callconv(.c) abi.Status {
+            const loaded: *const Loaded = @ptrCast(@alignCast(host.context));
+            Probe.describe(plugin, 0);
+            plugin.name = .of(if (seen_len == 0) "unnamed" else "named");
+            const name = loaded.category();
+            @memcpy(seen[0..name.len], name);
+            seen_len = name.len;
+            plugin.plugin_version = .of("1.0.0");
+            return .ok;
+        }
+    };
+    var plugins: Plugins = try .init(testing.allocator, &.{}, .{});
+    defer plugins.deinit();
+    try plugins.add(Named.init, null);
+    try testing.expectEqualStrings("Plugin", Named.seen[0..Named.seen_len]);
+    try plugins.load(Named.init, null, &testManifest("named", "1.0.0"));
+    try testing.expectEqualStrings("named", Named.seen[0..Named.seen_len]);
 }
 
 const Poster = struct {

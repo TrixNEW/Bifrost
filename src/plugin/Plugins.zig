@@ -343,7 +343,7 @@ pub fn load(self: *Plugins, entry: abi.InitFn, library: ?Library, manifest: ?*co
     if (caps.admission) self.admission = loaded;
     loaded.ready.store(true, .release);
     Log.named(.info, meta.name(), "Loaded v{s}", .{meta.version()});
-    if (meta.package.len != 0) Log.named(.debug, meta.name(), "Loaded from {s}", .{meta.package});
+    if (meta.package.len != 0) Log.named(.debug, meta.name(), "Loaded from {s}: {s}", .{ meta.package, meta.description() });
 }
 
 pub fn metadata(self: *const Plugins, index: usize) *const Metadata {

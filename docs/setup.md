@@ -47,11 +47,13 @@ name = "lobby"
 address = "10.0.0.2:19132"   # Quark's private address
 ```
 
-Start Bifrost once. It creates the private key file and logs its public key:
+Start Bifrost once with `[logging] level = "debug"`. It creates the private key file and logs its public key:
 
 ```
-Backends must trust proxy key MHYwEAYHKoZIzj0CAQYFK4EEACIDYgAE...
+Proxy key MHYwEAYHKoZIzj0CAQYFK4EEACIDYgAE...
 ```
+
+At info level only the key's fingerprint is logged.
 
 ## 2. Quark
 

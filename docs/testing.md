@@ -35,7 +35,7 @@ These checks need a Bedrock 1.26.60 client signed in to Xbox and Microsoft's sig
 
 1. Start Quark with `xbox-auth = true` on a private address, say `10.0.0.2:19133`, and note its log.
 2. Configure Bifrost as in the [setup guide](setup.md): managed sessions, `[auth] mode = "verify"`, Quark as the
-   only `[[backend]]`. Start it once and copy the logged proxy key into Quark's `trusted-proxy-keys`. Restart Quark
+   only `[[backend]]`. Start it once at debug level and copy the logged proxy key into Quark's `trusted-proxy-keys`. Restart Quark
    and check it logs `Trusting 1 proxy key(s)`.
 3. Set `[logging] level = "debug"` in Bifrost so handshake stages and dial times show.
 4. In the client, add Bifrost's address and port as a server. The server list should show Bifrost's MOTD and

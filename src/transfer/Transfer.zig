@@ -88,9 +88,8 @@ target_spawn: ?Handoff.Target = null,
 target_ids: self_id.Ids = .{},
 target_modes: struct { player: i32, world: i32 } = .{ .player = 0, .world = 0 },
 handoff: ?Handoff = null,
-// When the current handoff step gives up on a silent client. Vanilla clients answer a change with
-// the loading screen of the id we sent, but a screen opened over the handoff's fake world may never
-// close, so waiting for the ack to the end would burn the whole phase timeout.
+// When the current handoff step gives up on a silent client: a screen opened over the handoff's
+// fake world may never close, so waiting for one would burn the whole phase timeout.
 handoff_deadline_ns: u64 = 0,
 // What the target's StartGame set for the world, sent on its own since that StartGame never reaches the client
 world: Managed.Outbox,
@@ -416,12 +415,12 @@ fn release(self: *Transfer, host: Host) !void {
     self.queue.clear();
 }
 
-// Give the step the client owes an answer for a deadline, unless none is open. A change moves the
-// wake too: a fully silent client sends nothing to pump the session, so its fallback has to be the
-// moment the timer fires, not the next packet.
+// Give the step the client owes an answer a deadline, capped by the transfer's own. A silent client
+// sends nothing to pump the session, so the timer has to carry the fallback, not the next packet.
 fn armHandoff(self: *Transfer, host: Host) !void {
     const managed = host.managed;
-    const next: u64 = if (managed.handoff_acks != 0) clock.ns(host.io) + handoff_fallback_ns else 0;
+    // Never outlive the phase or total timeout: past it the transfer expires rather than settles.
+    const next: u64 = if (managed.handoff_acks != 0) @min(clock.ns(host.io) + handoff_fallback_ns, self.state.nextDeadline()) else 0;
     if (next == self.handoff_deadline_ns) return;
     self.handoff_deadline_ns = next;
     try self.armTimer(host);
@@ -477,8 +476,8 @@ fn armTimer(self: *Transfer, host: Host) !void {
     if (self.timer) |*timer| timer.cancel(host.io);
     self.timer = null;
     self.timer_fired.store(false, .monotonic);
-    // Wake at the sooner of the phase timeout and an open handoff step's fallback deadline, so a
-    // client that stops sending altogether is still moved on by the timer instead of the phase burn.
+    // Wake at the sooner of the transfer deadline and an open handoff step's fallback, so a client
+    // that stops sending altogether is still moved on by the timer.
     const phase = self.state.nextDeadline();
     const deadline = if (self.handoff_deadline_ns != 0 and self.handoff_deadline_ns < phase) self.handoff_deadline_ns else phase;
     self.timer = try host.io.concurrent(wake, .{ host.io, deadline, &self.timer_fired, host.notify });

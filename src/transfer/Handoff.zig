@@ -10,6 +10,14 @@ pub const overworld: i32 = 0;
 pub const nether: i32 = 1;
 pub const the_end: i32 = 2;
 
+// The proxy allocates its handoff loading-screen ids from the top of the range. Backends hand out
+// small per-session ids, so a late ack naming one in this band is answerable to the proxy alone.
+pub const proxy_id_base: u32 = 0xffff_0000;
+
+pub fn allocated(id: u32) bool {
+    return id >= proxy_id_base;
+}
+
 const blank_radius_blocks = 8;
 
 pub const Target = struct {
@@ -19,9 +27,8 @@ pub const Target = struct {
 
 pub const Progress = enum { sent_target, arrived };
 
-/// How a client answers a dimension change: modern clients close the loading screen we named with
-/// an id, older ones send the legacy PlayerAction cause. Opening the screen only says the client
-/// saw the change; a handoff's fake world may never let it report finishing.
+/// How a client answers a dimension change. Opening a screen only says the client saw the change;
+/// a handoff's fake world may never let it report finishing.
 pub const Ack = union(enum) {
     legacy,
     screen: u32,
@@ -31,8 +38,7 @@ pub const Ack = union(enum) {
 target: Target,
 via: ?i32,
 step: enum { via, target, arrived },
-// Modern clients answer a ChangeDimension by closing its loading screen, which names the change
-// through the id we sent. These track the id of each handoff's own changes.
+// The id each of our changes went out with, so screen acks match their step.
 via_id: ?u32 = null,
 target_id: ?u32 = null,
 

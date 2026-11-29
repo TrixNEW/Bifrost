@@ -44,6 +44,23 @@ fn pumpFor(player: *Player, ms: i64) !void {
     _ = try player.countGamePackets("", ms);
 }
 
+fn screenAck(buffer: []u8, id: u32, end: bool) ![]const u8 {
+    return managed.typedPacket(buffer, .{ .server_bound_loading_screen = .{
+        .loading_screen_packet_type = if (end) .endloadingscreen else .startloadingscreen,
+        .loading_screen_id = id,
+    } });
+}
+
+fn legacyAck(buffer: []u8, runtime_id: u64) ![]const u8 {
+    return managed.typedPacket(buffer, .{ .player_action = .{
+        .player_runtime_id = runtime_id,
+        .action = .changedimensionack,
+        .block_position = .{ .x = 0, .y = 0, .z = 0 },
+        .result_pos = .{ .x = 0, .y = 0, .z = 0 },
+        .face = 0,
+    } });
+}
+
 test "a same-dimension move detours once and lands on the target spawn" {
     for ([_]Vec3f{ spawn, far }) |position| {
         var rig: Rig = undefined;
@@ -84,6 +101,111 @@ test "the old backend's last dimension change isn't taken for the handoff's" {
     try rig.waitFor(.transfers_committed, 1);
     try std.testing.expectEqual(@as(usize, 3), rig.player.changes.items.len);
     try expectLanded(rig.player, nether, far);
+}
+
+test "a modern client crosses on screen acks alone, none of them reaching the target" {
+    var rig: Rig = undefined;
+    try rig.start(.{ .b_content = .{ .position = far } });
+    defer rig.deinit();
+    rig.player.modern_acks = true;
+    try moveTo(&rig, 1, 1);
+
+    // The detour and the target both settled by their screens, in the ids the proxy allocated
+    try std.testing.expectEqual(@as(usize, 2), rig.player.changes.items.len);
+    const via = rig.player.changes.items[0].loading_screen_id.?;
+    const target = rig.player.changes.items[1].loading_screen_id.?;
+    try std.testing.expect(via >= 0xffff_0000 and target >= 0xffff_0000);
+    try std.testing.expectEqual(@as(u32, 0), rig.b.loading_acks.load(.acquire));
+    try expectLanded(rig.player, overworld, far);
+
+    // And a second trip over the same pair acks just as well
+    try moveTo(&rig, 0, 2);
+    try std.testing.expectEqual(@as(usize, 4), rig.player.changes.items.len);
+    for (rig.player.changes.items[2..]) |change| try std.testing.expect(change.loading_screen_id.? >= 0xffff_0000);
+    try std.testing.expectEqual(@as(u32, 0), rig.b.loading_acks.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 0), rig.a.loading_acks.load(.acquire));
+}
+
+test "mixed ack types settle each handoff step exactly once" {
+    var rig: Rig = undefined;
+    try rig.start(.{});
+    defer rig.deinit();
+    rig.player.modern_acks = true;
+    rig.player.hold_acks = true;
+
+    try rig.transfer(1);
+    try waitForChanges(&rig, 1);
+    // A real close for the via step, and a bare legacy ack that must not skip ahead
+    var screen: [64]u8 = undefined;
+    var action: [64]u8 = undefined;
+    const via = rig.player.changes.items[0].loading_screen_id.?;
+    try rig.player.send(&.{try screenAck(&screen, via, true), try legacyAck(&action, rig.player.runtime_id)});
+    try pumpFor(rig.player, 300);
+    // The legacy twin answered nothing that the close hadn't: still exactly two steps owed one
+    try waitForChanges(&rig, 2);
+    try std.testing.expectEqual(@as(usize, 2), rig.player.changes.items.len);
+    try std.testing.expectEqual(@as(u64, 0), rig.stats().transfers_committed);
+
+    const target = rig.player.changes.items[1].loading_screen_id.?;
+    try rig.player.send(&.{try screenAck(&screen, target, true), try legacyAck(&action, rig.player.runtime_id)});
+    try rig.waitFor(.transfers_committed, 1);
+    try pumpFor(rig.player, 300);
+    // Duplicates left over from either step can't add a third change
+    var late: [64]u8 = undefined;
+    try rig.player.send(&.{try screenAck(&screen, via, true), try screenAck(&late, target, true), try legacyAck(&action, rig.player.runtime_id)});
+    try pumpFor(rig.player, 300);
+    try std.testing.expectEqual(@as(usize, 2), rig.player.changes.items.len);
+    try std.testing.expectEqual(@as(u64, 1), rig.stats().transfers_committed);
+    try std.testing.expectEqual(@as(u32, 0), rig.b.loading_acks.load(.acquire));
+}
+
+test "acks delayed past the switch stay off the target" {
+    var rig: Rig = undefined;
+    try rig.start(.{});
+    defer rig.deinit();
+    try moveTo(&rig, 1, 1); // the harness client's own (legacy) acks settled the steps
+
+    var screen: [64]u8 = undefined;
+    var action: [64]u8 = undefined;
+    var late: [64]u8 = undefined;
+    const via = rig.player.changes.items[0].loading_screen_id.?;
+    const target = rig.player.changes.items[1].loading_screen_id.?;
+    // The client's screens closed late, after the switch committed
+    try rig.player.send(&.{try screenAck(&screen, via, false), try screenAck(&action, target, true), try legacyAck(&late, rig.player.runtime_id)});
+    try pumpFor(rig.player, 300);
+    try std.testing.expectEqual(@as(u32, 0), rig.b.loading_acks.load(.acquire));
+    try std.testing.expectEqual(@as(u64, 1), rig.stats().transfers_committed);
+    try std.testing.expectEqual(@as(u64, 0), rig.stats().transfers_timed_out + rig.stats().transfers_failed_after_commit);
+
+    // The backend's own screens still pass through: only the proxy's band is consumed here
+    const echoes = rig.b.echoes.load(.acquire);
+    var out: [32]u8 = undefined;
+    try rig.player.send(&.{try managed.rawPacket(&out, managed.game_packet_id, "still here")});
+    try fixtures.waitFor(io, &rig.b.echoes, echoes + 1);
+}
+
+test "clients that keep screens open, or say nothing, cross on the capped fallback" {
+    // One run leaves the target screen open, the other answers nothing; both must still cross
+    for ([_]bool{ true, false }) |opens_only| {
+        var rig: Rig = undefined;
+        // The fallback caps at the phase timeout, so a generous one keeps this a fallback test
+        try rig.start(.{ .phase_timeout_ms = 8_000, .b_content = .{ .dimension = nether, .position = far } });
+        defer rig.deinit();
+        rig.player.modern_acks = opens_only;
+        rig.player.close_screens = false;
+        rig.player.hold_acks = true;
+
+        const started = std.Io.Clock.awake.now(io);
+        try rig.transfer(1);
+        try waitForChanges(&rig, 1);
+        if (opens_only) try rig.player.releaseAcks(); // opens the screen, closes none
+        try rig.waitFor(.transfers_committed, 1);
+        const took = started.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds();
+        try std.testing.expect(took >= 4_500 and took <= 7_500);
+        try expectLanded(rig.player, nether, far);
+        try rig.transfer(0);
+        try rig.waitFor(.transfers_committed, 2);
+    }
 }
 
 fn backendTransfer(buffer: []u8, host: []const u8, port: u16) ![]const u8 {

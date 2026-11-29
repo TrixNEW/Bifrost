@@ -405,7 +405,7 @@ fn readSession(config: *Config, section: *const toml.Table, diag: *Diagnostic) E
 }
 
 fn readBackend(config: *Config, section: *const toml.Table, index: usize, diag: *Diagnostic) Error!void {
-    var backend: ?IpAddress = null;
+    var backend: ?Backend.Address = null;
     var name: ?[]const u8 = null;
     var max_players: u32 = 0;
     var draining = false;
@@ -415,7 +415,11 @@ fn readBackend(config: *Config, section: *const toml.Table, index: usize, diag: 
         const key: Key = .{ .section = "backend", .index = index, .name = entry.key_ptr.* };
         const value = entry.value_ptr.*;
         if (eql(key.name.?, "address")) {
-            backend = try address(diag, key, value, false);
+            const text = try string(diag, key, value);
+            backend = Backend.Address.parse(text) catch |err| return switch (err) {
+                error.InvalidAddress => fail(diag, key, "expected \"host:port\" or \"[IPv6]:port\", got \"{s}\"", .{text}),
+                error.InvalidPort => fail(diag, key, "needs a non-zero port, got \"{s}\"", .{text}),
+            };
         } else if (eql(key.name.?, "name")) {
             name = try string(diag, key, value);
         } else if (eql(key.name.?, "identity_key")) {
@@ -430,7 +434,7 @@ fn readBackend(config: *Config, section: *const toml.Table, index: usize, diag: 
     }
     const key: Key = .{ .section = "backend", .index = index, .name = "address" };
     const name_key: Key = .{ .section = "backend", .index = index, .name = "name" };
-    config.addBackend(name, backend orelse return fail(diag, key, "is required", .{})) catch |err| return switch (err) {
+    config.addBackendAddress(name, backend orelse return fail(diag, key, "is required", .{})) catch |err| return switch (err) {
         error.InvalidPort => fail(diag, key, "needs a non-zero port", .{}),
         error.DuplicateBackend => fail(diag, key, "duplicates an earlier backend", .{}),
         error.TooManyBackends => fail(diag, key, "more than {d} backends", .{Config.max_backends}),
@@ -570,6 +574,30 @@ test "full config reads every key" {
     try std.testing.expectEqualStrings("lobby", config.backends()[0].name());
     try std.testing.expectEqual(@as(u16, 3000), config.backends()[1].address.getPort());
     try std.testing.expectEqualStrings("[::1]:3000", config.backends()[1].name());
+}
+
+test "backend hostname addresses are parsed without resolving them" {
+    var diag: Diagnostic = .{};
+    const config = try parse(std.testing.allocator,
+        \\[[backend]]
+        \\address = "factions.tunnel:19133"
+        \\[[backend]]
+        \\address = "[2001:db8::1]:19134"
+    , &diag);
+    try std.testing.expectEqualStrings("factions.tunnel:19133", config.backends()[0].name());
+    try std.testing.expectEqualStrings("[2001:db8::1]:19134", config.backends()[1].name());
+    try expectInvalid(
+        "[[backend]]\naddress = \"factions.tunnel:19133\"\n[[backend]]\naddress = \"FACTIONS.TUNNEL:19133\"\n",
+        "backend[1].address: duplicates an earlier backend",
+    );
+    try expectInvalid(
+        "[[backend]]\naddress = \"factions.tunnel:65536\"\n",
+        "backend[0].address: needs a non-zero port, got \"factions.tunnel:65536\"",
+    );
+    try expectInvalid(
+        "[[backend]]\naddress = \"http://factions.tunnel:19133\"\n",
+        "backend[0].address: expected \"host:port\" or \"[IPv6]:port\", got \"http://factions.tunnel:19133\"",
+    );
 }
 
 test "metrics are off unless an address is given" {

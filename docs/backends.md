@@ -21,12 +21,39 @@ Without the third point, a backend that checks the Login against the transport i
 Quark v6 both do for Xbox logins) turns every proxied player away. That is deliberate: the check is what stops a
 replayed Login, and Bifrost doesn't try to work around it.
 
+## Backend addresses
+
+Use `127.0.0.1:19133`, `[::1]:19133` or a hostname such as `factions.tunnel:19133` in
+`[[backend]] address`. Give the backend an explicit `name` if the address exceeds the 48-byte name limit.
+The Bifrost executable uses the system resolver, including `/etc/hosts` on Linux, outside the proxy worker
+threads. Each new dial and health probe resolves the configured hostname again, subject to system caching.
+Resolution failures follow the normal backend failover and health recovery rules. Existing connections keep
+their negotiated ICE path. Keep `identity_key` set to the backend's public key when its address can change.
+
+### Calagopus Tundra
+
+Use the `.tunnel` hostname visible **inside the Bifrost container**. Tundra maps it to a loopback forwarder
+in that container and opens one socket per offered port and protocol. Offer the backend's signaling port
+as TCP. A successful `GET /v1/join` only verifies signaling.
+[Tundra frontend plan](https://github.com/calagopus/tundra/blob/5265b2f1df83b3566ddf92075cdfa26539d1323f/tundra-node/src/node/plan.rs#L12-L47).
+
+To carry ICE through Tundra, the backend must listen on a fixed UDP port or a bounded set of UDP ports that
+it offers through Tundra. The SDP answer must advertise a candidate with the tunnel's numeric loopback
+IP and an offered UDP port that reaches the corresponding ICE socket. Check the actual SDP and verify a
+full join with gameplay traffic from the Bifrost container. The backend's container IP and arbitrary UDP
+ports are usually unreachable over this tunnel. Bifrost uses the signaling address for HTTP and negotiates
+UDP using ICE candidates from the SDP. See [Calagopus Offered Ports](https://calagopus.com/docs/panel/features/server/network/connections#offered-ports).
+
+If the backend cannot advertise a usable tunnel candidate, use a routed private network for ICE or a
+reachable TURN relay with `backend_ice = "shared"`. Private ICE mode gathers local candidates and disables
+Bifrost's STUN/TURN servers for backend dials.
+
 ## Routing and Transfer packets
 
 New players join the `[routing] join` backends and fall back to the `fallback` ones; without `[routing]` the
-first `[[backend]]` takes them and the others are fallbacks in order. A backend's own Transfer packet to an address or name listed in `[[backend]]` moves
-the player inside the proxy in managed mode, and is dropped when it points anywhere else unless `[transfer]
-external = true`. See [Running Bifrost](operations.md#routing).
+first `[[backend]]` takes them and the others are fallbacks in order. In managed mode, a backend's Transfer
+packet can target a configured backend name or its configured host and port. Hostnames are matched
+case-insensitively. Other destinations require `[transfer] external = true`. See [Running Bifrost](operations.md#routing).
 
 During a transfer the target sees the player's Login before the old backend sees them leave, so backends that
 share inventories or other player data need to hand it over themselves. See

@@ -52,7 +52,7 @@ pub const Rig = struct {
         proxy_config.content_policy = options.content_policy;
         proxy_config.max_transfers = options.max_transfers;
         proxy_config.slow_player_timeout_ms = options.slow_player_timeout_ms;
-        if (options.b_name) |name| proxy_config.backend_storage[1] = try .init(name, proxy_config.backend_storage[1].address);
+        if (options.b_name) |name| proxy_config.backend_storage[1] = try .initAddress(name, proxy_config.backend_storage[1].address);
         self.config = proxy_config;
         self.health = .init(self.config.backends(), 60_000, 100);
         try self.running.startWith(io, options.allocator, proxy_config, .{

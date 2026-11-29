@@ -1,6 +1,7 @@
 const std = @import("std");
 const nethernet = @import("nethernet");
 const IpAddress = std.Io.net.IpAddress;
+const HostName = std.Io.net.HostName;
 
 const Backend = @This();
 
@@ -19,7 +20,76 @@ pub const Id = enum(u8) {
     }
 };
 
-address: IpAddress,
+pub const Address = union(enum) {
+    ip: IpAddress,
+    hostname: struct {
+        port: u16,
+        len: u8,
+        bytes: [HostName.max_len]u8,
+
+        fn host(self: *const @This()) HostName {
+            return .{ .bytes = self.bytes[0..self.len] };
+        }
+    },
+
+    pub const max_text_len = HostName.max_len + 6;
+
+    pub fn parse(text: []const u8) IpAddress.ParseLiteralError!Address {
+        if (IpAddress.parseLiteral(text)) |ip| {
+            if (ip.getPort() == 0) return error.InvalidPort;
+            return .{ .ip = ip };
+        } else |err| if (err == error.InvalidPort) return err;
+
+        const colon = std.mem.lastIndexOfScalar(u8, text, ':') orelse return error.InvalidAddress;
+        const host = text[0..colon];
+        HostName.validate(host) catch return error.InvalidAddress;
+        const port_text = text[colon + 1 ..];
+        for (port_text) |c| if (!std.ascii.isDigit(c)) return error.InvalidPort;
+        const port = std.fmt.parseInt(u16, port_text, 10) catch return error.InvalidPort;
+        if (port == 0) return error.InvalidPort;
+        var result: Address = .{ .hostname = .{ .port = port, .len = @intCast(host.len), .bytes = undefined } };
+        @memcpy(result.hostname.bytes[0..host.len], host);
+        return result;
+    }
+
+    pub fn getPort(self: *const Address) u16 {
+        return switch (self.*) {
+            .ip => |ip| ip.getPort(),
+            .hostname => |host| host.port,
+        };
+    }
+
+    pub fn eql(self: *const Address, other: *const Address) bool {
+        return switch (self.*) {
+            .ip => |*ip| other.* == .ip and ip.eql(&other.ip),
+            .hostname => |*host| other.* == .hostname and host.port == other.hostname.port and
+                std.ascii.eqlIgnoreCase(host.host().bytes, other.hostname.host().bytes),
+        };
+    }
+
+    pub fn matches(self: *const Address, host: []const u8, ip: ?IpAddress, port: u16) bool {
+        return switch (self.*) {
+            .ip => |*configured| if (ip) |literal| configured.eql(&literal) else false,
+            .hostname => |*configured| configured.port == port and std.ascii.eqlIgnoreCase(configured.host().bytes, host),
+        };
+    }
+
+    pub fn connect(self: *const Address, io: std.Io) HostName.ConnectError!std.Io.net.Stream {
+        return switch (self.*) {
+            .ip => |ip| ip.connect(io, .{ .mode = .stream }),
+            .hostname => |*host| host.host().connect(io, host.port, .{ .mode = .stream }),
+        };
+    }
+
+    pub fn format(self: Address, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        switch (self) {
+            .ip => |ip| try ip.format(w),
+            .hostname => |*host| try w.print("{s}:{d}", .{ host.host().bytes, host.port }),
+        }
+    }
+};
+
+address: Address,
 name_len: u8,
 name_storage: [max_name_len]u8,
 max_players: u32 = 0,
@@ -29,6 +99,10 @@ identity_key: ?nethernet.sdp_identity.Key = null,
 pub const InitError = error{ InvalidPort, InvalidName };
 
 pub fn init(name_text: ?[]const u8, address: IpAddress) InitError!Backend {
+    return initAddress(name_text, .{ .ip = address });
+}
+
+pub fn initAddress(name_text: ?[]const u8, address: Address) InitError!Backend {
     if (address.getPort() == 0) return error.InvalidPort;
     var self: Backend = .{ .address = address, .name_len = 0, .name_storage = undefined };
     const text = name_text orelse std.fmt.bufPrint(&self.name_storage, "{f}", .{address}) catch return error.InvalidName;

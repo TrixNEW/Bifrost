@@ -310,7 +310,11 @@ pub fn joinAll(self: *Config) void {
 pub const AddBackendError = Backend.InitError || error{ TooManyBackends, DuplicateBackend, DuplicateName };
 
 pub fn addBackend(self: *Config, name: ?[]const u8, address: IpAddress) AddBackendError!void {
-    const backend: Backend = try .init(name, address);
+    return self.addBackendAddress(name, .{ .ip = address });
+}
+
+pub fn addBackendAddress(self: *Config, name: ?[]const u8, address: Backend.Address) AddBackendError!void {
+    const backend: Backend = try .initAddress(name, address);
     for (self.backends()) |*existing| {
         if (existing.address.eql(&address)) return error.DuplicateBackend;
     }

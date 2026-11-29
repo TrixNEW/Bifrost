@@ -37,7 +37,8 @@ pub fn main(init: std.process.Init) !void {
     if (log_settings.level == .trace) bifrost.enableNativeTrace();
 
     waitForEntropy(init.io);
-    const rt = try zio.Runtime.init(init.gpa, .{ .executors = .exact(config.workers) });
+    // Tundra aliases and other local names must follow the system's name service configuration.
+    const rt = try zio.Runtime.init(init.gpa, .{ .executors = .exact(config.workers), .dns = .{ .custom_resolver = false } });
     defer rt.deinit();
 
     // Reloaded on the runtime's tasks, so they use its io

@@ -70,7 +70,7 @@ pub const Backend = struct {
     server: net.Server = undefined,
     serving: bool = false,
     parked: ?Silent = null,
-    bound: IpAddress = loopback,
+    bound: IpAddress,
     task: ?std.Io.Future(void) = null,
     stopping: std.atomic.Value(bool) = .init(false),
     greeting: ?[]const u8,
@@ -84,6 +84,7 @@ pub const Backend = struct {
     burst_bytes: u32,
 
     pub const Options = struct {
+        bind: IpAddress = loopback,
         // What its server list status reports
         players: u32 = 0,
         greeting: ?[]const u8 = null,
@@ -97,6 +98,7 @@ pub const Backend = struct {
     pub fn start(self: *Backend, io: std.Io, options: Options) !void {
         self.* = .{
             .io = io,
+            .bound = options.bind,
             .greeting = options.greeting,
             .replies = options.replies,
             .players = .init(options.players),
@@ -105,7 +107,7 @@ pub const Backend = struct {
         };
         if (options.serving) return self.serve();
         // Holds the port so serve() can come back on the same address
-        self.parked = try silent(io);
+        self.parked = try silentAt(io, self.bound);
         self.bound = self.parked.?.address;
     }
 

@@ -113,6 +113,7 @@ file_max_mb = 16
 [[backend]]
 # Defaults to the address. Backends speak NetherNet too, this is their HTTP signaling address
 name = "lobby"
+# IPv4, bracketed IPv6 or a hostname, e.g. "[::1]:19133" or "factions.tunnel:19133"
 address = "127.0.0.1:19133"
 # The backend's base64 DER P-384 public key, used to verify its WebRTC identity.
 # identity_key = "MHYwEAYHKoZIzj0CAQYFK4EEACIDYgAE..."

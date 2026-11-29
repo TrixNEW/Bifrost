@@ -113,7 +113,7 @@ pub fn checkAll(self: *Health, io: std.Io) error{Canceled}!void {
 fn check(self: *Health, io: std.Io, index: usize) void {
     const backend = &self.backends[index];
     const entry = &self.entries[index];
-    const players_now = probe(io, backend.address, self.timeout_ms) catch |err| {
+    const players_now = probeAddress(io, &backend.address, self.timeout_ms) catch |err| {
         if (err == error.Canceled) return;
         entry.status.store(.unhealthy, .release);
         if (!entry.probe_failed.swap(true, .monotonic))
@@ -134,6 +134,7 @@ fn check(self: *Health, io: std.Io, index: usize) void {
 
 fn probeFailure(err: anyerror) []const u8 {
     return switch (err) {
+        error.UnknownHostName, error.NoAddressReturned, error.NameServerFailure => "its hostname did not resolve",
         error.ConnectionRefused => "nothing is listening on its signaling port",
         error.Timeout => "its status query got no answer in time",
         error.BackendUnavailable => "it answered the status query with an error",
@@ -146,6 +147,10 @@ fn probeFailure(err: anyerror) []const u8 {
 
 /// Asks the backend's signaling endpoint for its status, the same query the game's server list makes.
 pub fn probe(io: std.Io, address: std.Io.net.IpAddress, timeout_ms: u32) !u32 {
+    return probeAddress(io, &.{ .ip = address }, timeout_ms);
+}
+
+fn probeAddress(io: std.Io, address: *const Backend.Address, timeout_ms: u32) !u32 {
     const Result = union(enum) { players: anyerror!u32, timeout: std.Io.Cancelable!void };
     var results: [2]Result = undefined;
     var select = std.Io.Select(Result).init(io, &results);
@@ -161,12 +166,12 @@ pub fn probe(io: std.Io, address: std.Io.net.IpAddress, timeout_ms: u32) !u32 {
     };
 }
 
-fn query(io: std.Io, address: std.Io.net.IpAddress) anyerror!u32 {
-    const stream = try address.connect(io, .{ .mode = .stream });
+fn query(io: std.Io, address: *const Backend.Address) anyerror!u32 {
+    const stream = try address.connect(io);
     defer stream.close(io);
     var send_buffer: [128]u8 = undefined;
     var sender = stream.writer(io, &send_buffer);
-    sender.interface.print("GET /v1/join HTTP/1.1\r\nHost: {f}\r\nConnection: close\r\n\r\n", .{address}) catch return sender.err orelse error.WriteFailed;
+    sender.interface.print("GET /v1/join HTTP/1.1\r\nHost: {f}\r\nConnection: close\r\n\r\n", .{address.*}) catch return sender.err orelse error.WriteFailed;
     sender.interface.flush() catch return sender.err orelse error.WriteFailed;
 
     var receive_buffer: [8 * 1024]u8 = undefined;

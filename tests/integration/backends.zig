@@ -1,6 +1,7 @@
 const std = @import("std");
 const bifrost = @import("bifrost");
 const nethernet = @import("nethernet");
+const zio = @import("zio");
 const fixtures = @import("../support/fixtures.zig");
 const net = @import("../support/net.zig");
 
@@ -56,24 +57,27 @@ test "players are spread round-robin across backends" {
     for (&backends) |*backend| try std.testing.expectEqual(@as(u32, 2), backend.connects.load(.acquire));
 }
 
-test "private backend ICE dials while the public STUN server is silent" {
+test "backend hostname resolves on zio and private ICE bypasses a silent public STUN server" {
+    const runtime = try zio.Runtime.init(gpa, .{ .dns = .{ .custom_resolver = false } });
+    defer runtime.deinit();
+    const runtime_io = runtime.io();
     var server: Backend = undefined;
-    try server.start(io, .{});
+    try server.start(runtime_io, .{});
     defer server.deinit();
-    const backend = try bifrost.Backend.init(null, server.address());
+    const backend = try hostnameBackend("localhost", server.address().getPort());
 
-    const stun_sink = try fixtures.loopback.bind(io, .{ .mode = .dgram, .protocol = .udp });
-    defer stun_sink.close(io);
+    const stun_sink = try fixtures.loopback.bind(runtime_io, .{ .mode = .dgram, .protocol = .udp });
+    defer stun_sink.close(runtime_io);
     var buffer: [64]u8 = undefined;
     const stun = try std.fmt.bufPrint(&buffer, "stun:127.0.0.1:{d}", .{stun_sink.address.getPort()});
     var settings: bifrost.NetherNet.Settings = .{
-        .identity = fixtures.identity(io),
+        .identity = fixtures.identity(runtime_io),
         .ice_servers = &.{stun},
         .connect_timeout_ms = fixtures.dead_timeout_ms,
     };
 
     var shared: bifrost.NetherNet = undefined;
-    try shared.init(gpa, io, settings);
+    try shared.init(gpa, runtime_io, settings);
     defer shared.deinit();
     if (shared.dial(&backend)) |connection| {
         connection.destroy();
@@ -83,7 +87,7 @@ test "private backend ICE dials while the public STUN server is silent" {
     settings.private_backend_ice = true;
     settings.connect_timeout_ms = fixtures.connect_timeout_ms;
     var private: bifrost.NetherNet = undefined;
-    try private.init(gpa, io, settings);
+    try private.init(gpa, runtime_io, settings);
     defer private.deinit();
     try std.testing.expectEqualStrings(stun, std.mem.span(private.serverOptions().native.ice_servers[0]));
 
@@ -94,7 +98,7 @@ test "private backend ICE dials while the public STUN server is silent" {
     try std.testing.expectEqualStrings("private echo", message.data);
 }
 
-test "backend identity pin requires the listener's signing key" {
+test "backend hostname preserves the identity pin" {
     const identity = fixtures.identity(io);
     const listener = try nethernet.EndpointListener.listen(gpa, io, fixtures.loopback, .{
         .connection = .{ .allow_anonymous = true, .server_identity_key = identity },
@@ -106,19 +110,103 @@ test "backend identity pin requires the listener's signing key" {
     try transport.init(gpa, io, .{ .identity = fixtures.identity(io) });
     defer transport.deinit();
 
-    var wrong = try bifrost.Backend.init(null, listener.server.socket.address);
+    var wrong = try hostnameBackend("localhost", listener.server.socket.address.getPort());
     wrong.identity_key = fixtures.identity(io).public_key;
     if (transport.dial(&wrong)) |connection| {
         connection.destroy();
         return error.UnexpectedBackendIdentity;
     } else |err| try std.testing.expectEqual(error.SignatureVerificationFailed, err);
 
-    var matching = try bifrost.Backend.init(null, listener.server.socket.address);
+    var matching = wrong;
     matching.identity_key = identity.public_key;
     const connection = try transport.dial(&matching);
     defer connection.destroy();
     try std.testing.expect(connection.identity_issuer_verified);
     try std.testing.expectEqual(identity.public_key.toCompressedSec1(), connection.public_key.?.toCompressedSec1());
+}
+
+fn hostnameBackend(host: []const u8, port: u16) !bifrost.Backend {
+    var buffer: [bifrost.Backend.Address.max_text_len]u8 = undefined;
+    const address = try bifrost.Backend.Address.parse(try std.fmt.bufPrint(&buffer, "{s}:{d}", .{ host, port }));
+    return .initAddress(null, address);
+}
+
+test "backend IPv6 signaling works with private ICE" {
+    var backend: Backend = undefined;
+    backend.start(io, .{ .players = 3, .bind = .{ .ip6 = .loopback(0) } }) catch |err| switch (err) {
+        error.AddressFamilyUnsupported, error.AddressUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer backend.deinit();
+    var config = try fixtures.config(&.{backend.address()});
+    config.private_backend_ice = true;
+    var running: RunningWorkers = undefined;
+    try running.start(io, config);
+    defer running.deinit();
+
+    try expectAdvertised(&running, 3);
+    var player: Player = try .connect(io, running.address());
+    defer player.deinit();
+    try player.roundTrip("\xfehello");
+}
+
+test "backend hostname health and new connections follow address changes" {
+    const Resolver = struct {
+        var last_octet: std.atomic.Value(u8) = .init(0);
+
+        fn lookup(userdata: ?*anyopaque, host: std.Io.net.HostName, queue: *std.Io.Queue(std.Io.net.HostName.LookupResult), options: std.Io.net.HostName.LookupOptions) std.Io.net.HostName.LookupError!void {
+            if (!std.mem.eql(u8, host.bytes, "factions.tunnel")) return io.vtable.netLookup(userdata, host, queue, options);
+            defer queue.close(io);
+            const octet = last_octet.load(.acquire);
+            if (octet == 0) return error.UnknownHostName;
+            queue.putOne(io, .{ .address = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, octet }, .port = options.port } } }) catch |err| switch (err) {
+                error.Canceled => return error.Canceled,
+                error.Closed => unreachable,
+            };
+        }
+    };
+    var vtable = io.vtable.*;
+    vtable.netLookup = Resolver.lookup;
+    const changing_io: std.Io = .{ .userdata = io.userdata, .vtable = &vtable };
+
+    var first: Backend = undefined;
+    try first.start(io, .{ .players = 1 });
+    defer first.deinit();
+    const port = first.address().getPort();
+    var second: Backend = undefined;
+    try second.start(io, .{ .players = 2, .bind = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 2 }, .port = port } } });
+    defer second.deinit();
+
+    var config: bifrost.Config = .{
+        .bind = fixtures.loopback,
+        .health_interval_ms = 100,
+        .health_timeout_ms = 50,
+        .private_backend_ice = true,
+    };
+    try config.addBackendAddress(null, (try hostnameBackend("factions.tunnel", port)).address);
+    var running: RunningWorkers = undefined;
+    try running.start(changing_io, config);
+    defer running.deinit();
+    try statusIs(&running, 0, .unhealthy);
+
+    Resolver.last_octet.store(1, .release);
+    try expectAdvertised(&running, 1);
+    var existing: Player = try .connect(io, running.address());
+    defer existing.deinit();
+    try existing.roundTrip("\xfehello");
+    try std.testing.expectEqual(@as(u32, 1), first.connects.load(.acquire));
+
+    Resolver.last_octet.store(2, .release);
+    try expectAdvertised(&running, 2);
+    var reconnected: Player = try .connect(io, running.address());
+    defer reconnected.deinit();
+    try reconnected.roundTrip("\xfehello");
+    try std.testing.expectEqual(@as(u32, 1), second.connects.load(.acquire));
+
+    Resolver.last_octet.store(0, .release);
+    try statusIs(&running, 0, .unhealthy);
+    try existing.roundTrip("\xfeoriginal");
+    try reconnected.roundTrip("\xfereconnected");
 }
 
 test "the server list shows the summed players of healthy backends" {

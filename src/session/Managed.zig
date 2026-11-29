@@ -844,9 +844,20 @@ fn findBackend(backends: []const Backend, host: []const u8, port: u16) ?Backend.
     const address = std.Io.net.IpAddress.parse(host, port) catch null;
     for (backends, 0..) |*backend, i| {
         if (std.mem.eql(u8, backend.name(), host)) return .of(i);
-        if (address) |ip| if (ip.eql(&backend.address)) return .of(i);
+        if (backend.address.matches(host, address, port)) return .of(i);
     }
     return null;
+}
+
+test "backend hostname transfers match the configured host and port" {
+    const backends = [_]Backend{
+        try .initAddress("factions", try .parse("factions.tunnel:19133")),
+        try .init("lobby", .{ .ip4 = .loopback(19134) }),
+    };
+    try std.testing.expectEqual(Backend.Id.of(0), findBackend(&backends, "FACTIONS.TUNNEL", 19133).?);
+    try std.testing.expectEqual(Backend.Id.of(0), findBackend(&backends, "factions", 0).?);
+    try std.testing.expectEqual(Backend.Id.of(1), findBackend(&backends, "127.0.0.1", 19134).?);
+    try std.testing.expectEqual(null, findBackend(&backends, "factions.tunnel", 19134));
 }
 
 fn displayName(self: *const Managed) []const u8 {

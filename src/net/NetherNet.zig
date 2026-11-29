@@ -127,7 +127,7 @@ fn verify(context: ?*anyopaque, token: []const u8) anyerror!?nethernet.sdp_ident
 
 /// Backends see the proxy's own key. Keep `backend` alive until the connection is destroyed.
 pub fn dial(self: *const NetherNet, backend: *const Backend) !*Connection {
-    var origin_buffer: [64]u8 = undefined;
+    var origin_buffer: ["http://".len + Backend.Address.max_text_len]u8 = undefined;
     const origin = try std.fmt.bufPrint(&origin_buffer, "http://{f}", .{backend.address});
     const token = try self.dialToken(std.Io.Clock.real.now(self.io).toSeconds());
     defer self.gpa.free(token);
@@ -165,6 +165,7 @@ fn dialToken(self: *const NetherNet, now: i64) ![]u8 {
 
 pub fn describe(err: anyerror) []const u8 {
     return switch (err) {
+        error.UnknownHostName, error.NoAddressReturned, error.NameServerFailure => "the backend hostname did not resolve",
         error.ConnectionRefused => "signaling refused, nothing listens on that port",
         error.NoAnswer => "ICE gathering or signaling timed out before the answer",
         error.HttpFailure, error.ServiceUnavailable, error.MissingAnswer, error.RemoteFailure, error.MalformedSignal, error.UnexpectedSignal, error.UnexpectedMessage, error.MalformedSdp, error.InvalidNetworkId => "signaling failed",

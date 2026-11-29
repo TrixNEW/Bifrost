@@ -27,6 +27,9 @@ STUN discovers an endpoint's NAT mapping. If the NAT prevents direct UDP connect
 or a reachable TURN relay. A TCP status response confirms signaling is reachable. Check the UDP route and
 candidate pairs before increasing `[limits] connect_timeout_ms`. That setting applies separately while gathering
 the offer, waiting for the signaling answer, and establishing ICE, DTLS and SCTP after the answer.
+Hostname lookups run within the signaling or health probe stage. A system lookup already in progress can
+take longer than the stage's timeout to unwind. See [Backend addresses](backends.md#backend-addresses) for
+hostnames and Calagopus Tundra port forwarding.
 
 ## Console
 

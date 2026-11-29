@@ -52,8 +52,9 @@ Bifrost's STUN/TURN servers for backend dials.
 
 New players join the `[routing] join` backends and fall back to the `fallback` ones; without `[routing]` the
 first `[[backend]]` takes them and the others are fallbacks in order. In managed mode, a backend's Transfer
-packet can target a configured backend name or its configured host and port. Hostnames are matched
-case-insensitively. Other destinations require `[transfer] external = true`. See [Running Bifrost](operations.md#routing).
+packet first looks for a configured host and port, then for a configured backend name. Hostnames are
+matched case-insensitively. Other destinations require `[transfer] external = true`.
+See [Running Bifrost](operations.md#routing).
 
 During a transfer the target sees the player's Login before the old backend sees them leave, so backends that
 share inventories or other player data need to hand it over themselves. See

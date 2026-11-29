@@ -28,8 +28,10 @@ or a reachable TURN relay. A TCP status response confirms signaling is reachable
 candidate pairs before increasing `[limits] connect_timeout_ms`. That setting applies separately while gathering
 the offer, waiting for the signaling answer, and establishing ICE, DTLS and SCTP after the answer.
 Hostname lookups run within the signaling or health probe stage. A system lookup already in progress can
-take longer than the stage's timeout to unwind. See [Backend addresses](backends.md#backend-addresses) for
-hostnames and Calagopus Tundra port forwarding.
+take longer than the stage's timeout to unwind. Canceled dials clean up in the background and count toward
+the proxy-wide `max_players` limit on hostname dials while they unwind. A stalled probe leaves the other
+backends on their regular health check schedule. Shutdown waits for outstanding lookups to exit.
+See [Backend addresses](backends.md#backend-addresses) for Calagopus Tundra port forwarding.
 
 ## Console
 

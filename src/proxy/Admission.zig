@@ -9,6 +9,7 @@ gpa: std.mem.Allocator,
 limit: u32,
 per_address: u32,
 active: std.atomic.Value(u32) = .init(0),
+hostname_dials: std.atomic.Value(u32) = .init(0),
 mutex: std.Io.Mutex = .init,
 by_address: std.AutoArrayHashMapUnmanaged([16]u8, u32) = .empty,
 
@@ -20,6 +21,7 @@ pub fn init(gpa: std.mem.Allocator, limit: u32, per_address: u32) error{OutOfMem
 }
 
 pub fn deinit(self: *Admission) void {
+    std.debug.assert(self.hostname_dials.load(.monotonic) == 0);
     self.by_address.deinit(self.gpa);
 }
 

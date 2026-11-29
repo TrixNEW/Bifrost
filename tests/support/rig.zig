@@ -25,6 +25,8 @@ pub const Rig = struct {
         b_content: sample.Content = .{},
         content_policy: @FieldType(bifrost.Config, "content_policy") = .initial,
         target: ?IpAddress = null,
+        target_address: ?bifrost.Backend.Address = null,
+        proxy_io: std.Io = io,
         connect_timeout_ms: u32 = fixtures.connect_timeout_ms,
         phase_timeout_ms: u32 = 5_000,
         timeout_ms: u32 = 15_000,
@@ -52,10 +54,13 @@ pub const Rig = struct {
         proxy_config.content_policy = options.content_policy;
         proxy_config.max_transfers = options.max_transfers;
         proxy_config.slow_player_timeout_ms = options.slow_player_timeout_ms;
-        if (options.b_name) |name| proxy_config.backend_storage[1] = try .initAddress(name, proxy_config.backend_storage[1].address);
+        if (options.b_name != null or options.target_address != null) {
+            const address = options.target_address orelse proxy_config.backend_storage[1].address;
+            proxy_config.backend_storage[1] = try .initAddress(options.b_name, address);
+        }
         self.config = proxy_config;
         self.health = .init(self.config.backends(), 60_000, 100);
-        try self.running.startWith(io, options.allocator, proxy_config, .{
+        try self.running.startWith(options.proxy_io, options.allocator, proxy_config, .{
             .auth = .{ .verify = &self.keys },
             .proxy_key = proxy_key,
             .plugins = options.plugins,

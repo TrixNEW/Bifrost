@@ -12,6 +12,7 @@ const Admission = @import("Admission.zig");
 const Budget = @import("Budget.zig");
 const Rate = @import("Rate.zig");
 const Backend = @import("../backend/Backend.zig");
+const Dial = @import("../backend/Dial.zig");
 const Transfer = @import("../transfer/Transfer.zig");
 pub const Link = @import("Link.zig");
 const Console = @import("Console.zig");
@@ -43,6 +44,7 @@ gpa: std.mem.Allocator,
 io: std.Io,
 config: Config,
 router: Router,
+hostname_dials: Dial.Group,
 scheduler: Scheduler,
 admission: *Admission,
 own_admission: Admission,
@@ -117,6 +119,7 @@ pub fn create(gpa: std.mem.Allocator, io: std.Io, config: Config, options: Optio
         .io = io,
         .config = config,
         .router = undefined,
+        .hostname_dials = undefined,
         .scheduler = .{ .io = io },
         .admission = undefined,
         .own_admission = own_admission,
@@ -128,6 +131,7 @@ pub fn create(gpa: std.mem.Allocator, io: std.Io, config: Config, options: Optio
         .env = undefined,
     };
     self.admission = options.admission orelse &self.own_admission;
+    self.hostname_dials = .{ .gpa = gpa, .active = &self.admission.hostname_dials, .limit = self.admission.limit };
     self.budget = options.budget orelse &self.own_budget;
     if (self.managed) |*shared| {
         shared.budget = self.budget;
@@ -146,6 +150,7 @@ pub fn create(gpa: std.mem.Allocator, io: std.Io, config: Config, options: Optio
         .stats = &self.stats,
         .scheduler = &self.scheduler,
         .transport = options.transport,
+        .hostname_dials = &self.hostname_dials,
         .observer_pool = if (self.observer_pool) |*pool| pool else null,
         .auth = options.auth,
         .router = &self.router,
@@ -480,6 +485,7 @@ fn rejection(err: anyerror) []const u8 {
         error.ServerFull => "server is full",
         error.TooManyFromAddress => "too many players from one address",
         error.NoBackendAvailable => "no backend is available",
+        error.TooManyHostnameDials => "too many pending backend connections",
         error.OutOfMemory => "out of memory",
         else => "couldn't set up the session",
     };
@@ -519,6 +525,7 @@ fn closeAll(self: *Proxy) void {
     _ = self.players.fetchSub(@intCast(arrived), .monotonic);
     if (console_request) |request| request.reply.finish(self.io, 0);
     while (self.links.pop()) |entry| self.retire(entry.value);
+    self.hostname_dials.drain(self.io);
     self.scheduler.ready.store(null, .monotonic);
 }
 

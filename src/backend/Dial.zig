@@ -7,23 +7,101 @@ const Dial = @This();
 
 pub const Result = anyerror!*NetherNet.Connection;
 
-done: std.atomic.Value(bool) = .init(false),
-result: Result = undefined,
+pub const Group = struct {
+    gpa: std.mem.Allocator,
+    active: *std.atomic.Value(u32),
+    limit: u32,
+    cleanup: std.Io.Group = .init,
 
-pub fn run(self: *Dial, transport: *const NetherNet, backend: *const Backend, notify: Notify) void {
-    self.result = transport.dial(backend);
-    self.done.store(true, .release);
-    notify.send();
+    pub fn drain(self: *Group, io: std.Io) void {
+        self.cleanup.cancel(io);
+    }
+};
+
+const State = enum(u8) { running, done, abandoned };
+
+const Work = struct {
+    state: std.atomic.Value(State) = .init(.running),
+    result: Result = error.Canceled,
+    task: std.Io.Future(void) = undefined,
+
+    fn run(self: *Work, transport: *const NetherNet, backend: *const Backend, notify: Notify) void {
+        self.result = transport.dial(backend);
+        if (self.state.cmpxchgStrong(.running, .done, .release, .monotonic) == null) notify.send();
+    }
+
+    fn discard(self: *Work, io: std.Io) void {
+        self.task.cancel(io);
+        if (self.result) |connection| connection.destroy() else |_| {}
+    }
+};
+
+const Hostname = struct {
+    work: Work = .{},
+    group: *Group,
+
+    fn destroy(self: *Hostname) void {
+        const group = self.group;
+        group.gpa.destroy(self);
+        _ = group.active.fetchSub(1, .monotonic);
+    }
+
+    fn discard(self: *Hostname, io: std.Io) void {
+        self.work.discard(io);
+        self.destroy();
+    }
+};
+
+work: Work = .{},
+hostname: ?*Hostname = null,
+pending: bool = false,
+
+pub fn start(self: *Dial, io: std.Io, group: *Group, transport: *const NetherNet, backend: *const Backend, notify: Notify) !void {
+    std.debug.assert(!self.pending);
+    if (backend.address == .hostname) {
+        var active = group.active.load(.monotonic);
+        while (true) {
+            if (active >= group.limit) return error.TooManyHostnameDials;
+            active = group.active.cmpxchgWeak(active, active + 1, .monotonic, .monotonic) orelse break;
+        }
+        errdefer _ = group.active.fetchSub(1, .monotonic);
+        const hostname = try group.gpa.create(Hostname);
+        errdefer group.gpa.destroy(hostname);
+        hostname.* = .{ .group = group };
+        hostname.work.task = try io.concurrent(Work.run, .{ &hostname.work, transport, backend, notify });
+        self.hostname = hostname;
+    } else {
+        self.work = .{};
+        self.work.task = try io.concurrent(Work.run, .{ &self.work, transport, backend, notify });
+    }
+    self.pending = true;
 }
 
-pub fn finished(self: *const Dial) ?Result {
-    if (!self.done.load(.acquire)) return null;
-    return self.result;
+pub fn take(self: *Dial, io: std.Io) ?Result {
+    if (!self.pending) return null;
+    const work = if (self.hostname) |hostname| &hostname.work else &self.work;
+    if (work.state.load(.acquire) != .done) return null;
+    work.task.await(io);
+    const result = work.result;
+    if (self.hostname) |hostname| hostname.destroy();
+    self.hostname = null;
+    self.pending = false;
+    return result;
 }
 
-pub fn cancel(self: *Dial, task: *std.Io.Future(void), io: std.Io) void {
-    task.cancel(io);
-    if (self.finished()) |result| {
-        if (result) |connection| connection.destroy() else |_| {}
+pub fn cancel(self: *Dial, io: std.Io) void {
+    if (!self.pending) return;
+    self.pending = false;
+    if (self.hostname) |hostname| {
+        self.hostname = null;
+        // Once abandoned, the task can no longer notify the owning link. A task that already
+        // published .done only has its notification left, so join it before releasing the link.
+        if (hostname.work.state.swap(.abandoned, .acq_rel) == .running) {
+            hostname.group.cleanup.concurrent(io, Hostname.discard, .{ hostname, io }) catch hostname.discard(io);
+        } else {
+            hostname.discard(io);
+        }
+    } else {
+        self.work.discard(io);
     }
 }

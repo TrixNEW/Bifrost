@@ -10,6 +10,7 @@ pub const Status = enum(u8) { unknown, healthy, unhealthy };
 const Entry = struct {
     status: std.atomic.Value(Status) = .init(.unknown),
     players: std.atomic.Value(u32) = .init(0),
+    checking: std.atomic.Value(bool) = .init(false),
     // Only probes say a backend is down or back, so a dial failure between passing probes doesn't flap
     probe_failed: std.atomic.Value(bool) = .init(false),
     dial_warned_ms: std.atomic.Value(u64) = .init(0),
@@ -92,8 +93,10 @@ pub fn onlinePlayers(self: *const Health) u32 {
 }
 
 pub fn run(self: *Health, io: std.Io) void {
+    var group: std.Io.Group = .init;
+    defer group.cancel(io);
     while (true) {
-        self.checkAll(io) catch return;
+        self.startChecks(io, &group);
         self.recheck.waitTimeout(io, .{ .duration = .{ .raw = .fromMilliseconds(self.interval_ms), .clock = .awake } }) catch |err| switch (err) {
             error.Timeout => {},
             error.Canceled => return,
@@ -104,16 +107,27 @@ pub fn run(self: *Health, io: std.Io) void {
 
 pub fn checkAll(self: *Health, io: std.Io) error{Canceled}!void {
     var group: std.Io.Group = .init;
-    for (0..self.backends.len) |index| {
-        group.concurrent(io, check, .{ self, io, index }) catch check(self, io, index);
-    }
+    self.startChecks(io, &group);
     try group.await(io);
+}
+
+fn startChecks(self: *Health, io: std.Io, group: *std.Io.Group) void {
+    for (0..self.backends.len) |index| {
+        const entry = &self.entries[index];
+        // A system lookup can outlive its timeout. Keep at most one probe per backend.
+        if (entry.checking.swap(true, .acq_rel)) continue;
+        group.concurrent(io, check, .{ self, io, index }) catch entry.checking.store(false, .release);
+    }
 }
 
 fn check(self: *Health, io: std.Io, index: usize) void {
     const backend = &self.backends[index];
     const entry = &self.entries[index];
-    const players_now = probeAddress(io, &backend.address, self.timeout_ms) catch |err| {
+    defer entry.checking.store(false, .release);
+    var results: [2]ProbeResult = undefined;
+    var select = Probe.init(io, &results);
+    defer select.cancelDiscard();
+    const players_now = probeAddress(&select, &backend.address, self.timeout_ms) catch |err| {
         if (err == error.Canceled) return;
         entry.status.store(.unhealthy, .release);
         if (!entry.probe_failed.swap(true, .monotonic))
@@ -147,16 +161,18 @@ fn probeFailure(err: anyerror) []const u8 {
 
 /// Asks the backend's signaling endpoint for its status, the same query the game's server list makes.
 pub fn probe(io: std.Io, address: std.Io.net.IpAddress, timeout_ms: u32) !u32 {
-    return probeAddress(io, &.{ .ip = address }, timeout_ms);
+    var results: [2]ProbeResult = undefined;
+    var select = Probe.init(io, &results);
+    defer select.cancelDiscard();
+    return probeAddress(&select, &.{ .ip = address }, timeout_ms);
 }
 
-fn probeAddress(io: std.Io, address: *const Backend.Address, timeout_ms: u32) !u32 {
-    const Result = union(enum) { players: anyerror!u32, timeout: std.Io.Cancelable!void };
-    var results: [2]Result = undefined;
-    var select = std.Io.Select(Result).init(io, &results);
-    defer select.cancelDiscard();
-    try select.concurrent(.timeout, std.Io.sleep, .{ io, std.Io.Duration.fromMilliseconds(timeout_ms), .awake });
-    try select.concurrent(.players, query, .{ io, address });
+const ProbeResult = union(enum) { players: anyerror!u32, timeout: std.Io.Cancelable!void };
+const Probe = std.Io.Select(ProbeResult);
+
+fn probeAddress(select: *Probe, address: *const Backend.Address, timeout_ms: u32) !u32 {
+    try select.concurrent(.timeout, std.Io.sleep, .{ select.io, std.Io.Duration.fromMilliseconds(timeout_ms), .awake });
+    try select.concurrent(.players, query, .{ select.io, address });
     return switch (try select.await()) {
         .players => |players| players,
         .timeout => |result| {

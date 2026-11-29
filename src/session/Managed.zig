@@ -842,11 +842,12 @@ pub fn dropKick(self: *Managed) void {
 
 fn findBackend(backends: []const Backend, host: []const u8, port: u16) ?Backend.Id {
     const address = std.Io.net.IpAddress.parse(host, port) catch null;
+    var named: ?Backend.Id = null;
     for (backends, 0..) |*backend, i| {
-        if (std.mem.eql(u8, backend.name(), host)) return .of(i);
         if (backend.address.matches(host, address, port)) return .of(i);
+        if (std.mem.eql(u8, backend.name(), host)) named = .of(i);
     }
-    return null;
+    return named;
 }
 
 test "backend hostname transfers match the configured host and port" {
@@ -858,6 +859,13 @@ test "backend hostname transfers match the configured host and port" {
     try std.testing.expectEqual(Backend.Id.of(0), findBackend(&backends, "factions", 0).?);
     try std.testing.expectEqual(Backend.Id.of(1), findBackend(&backends, "127.0.0.1", 19134).?);
     try std.testing.expectEqual(null, findBackend(&backends, "factions.tunnel", 19134));
+
+    const colliding = [_]Backend{
+        try .init("factions.tunnel", .{ .ip4 = .loopback(19134) }),
+        backends[0],
+    };
+    try std.testing.expectEqual(Backend.Id.of(1), findBackend(&colliding, "factions.tunnel", 19133).?);
+    try std.testing.expectEqual(Backend.Id.of(0), findBackend(&colliding, "factions.tunnel", 0).?);
 }
 
 fn displayName(self: *const Managed) []const u8 {

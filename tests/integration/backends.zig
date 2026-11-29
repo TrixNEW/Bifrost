@@ -4,6 +4,7 @@ const nethernet = @import("nethernet");
 const zio = @import("zio");
 const fixtures = @import("../support/fixtures.zig");
 const net = @import("../support/net.zig");
+const Rig = @import("../support/rig.zig").Rig;
 
 const Backend = fixtures.Backend;
 const Running = fixtures.Running;
@@ -207,6 +208,125 @@ test "backend hostname health and new connections follow address changes" {
     try statusIs(&running, 0, .unhealthy);
     try existing.roundTrip("\xfeoriginal");
     try reconnected.roundTrip("\xfereconnected");
+}
+
+const HeldLookup = struct {
+    var entered: std.Io.Event = .unset;
+    var release: std.Io.Event = .unset;
+    var base: std.Io = undefined;
+
+    fn wrap(base_io: std.Io, vtable: *std.Io.VTable) std.Io {
+        entered.reset();
+        release.reset();
+        base = base_io;
+        vtable.* = base_io.vtable.*;
+        vtable.netLookup = lookup;
+        return .{ .userdata = base_io.userdata, .vtable = vtable };
+    }
+
+    fn lookup(userdata: ?*anyopaque, host: std.Io.net.HostName, queue: *std.Io.Queue(std.Io.net.HostName.LookupResult), options: std.Io.net.HostName.LookupOptions) std.Io.net.HostName.LookupError!void {
+        if (!std.mem.eql(u8, host.bytes, "held.test")) return base.vtable.netLookup(userdata, host, queue, options);
+        defer queue.close(base);
+        entered.set(base);
+        release.waitUncancelable(base);
+        return error.UnknownHostName;
+    }
+};
+
+test "canceling a hostname dial leaves the worker responsive during resolver cleanup" {
+    const runtime = try zio.Runtime.init(gpa, .{ .dns = .{ .custom_resolver = false } });
+    defer runtime.deinit();
+    const runtime_io = runtime.io();
+    var vtable: std.Io.VTable = undefined;
+    const held_io = HeldLookup.wrap(runtime_io, &vtable);
+    var live: Backend = undefined;
+    try live.start(runtime_io, .{});
+    defer live.deinit();
+    var config = try fixtures.config(&.{live.address()});
+    try config.addBackendAddress(null, (try hostnameBackend("held.test", 19133)).address);
+    config.joinAll();
+    var running: Running = undefined;
+    try running.start(held_io, config, .{});
+    defer running.deinit();
+    defer HeldLookup.release.set(runtime_io);
+
+    var existing: Player = try .connect(runtime_io, running.address());
+    defer existing.deinit();
+    try existing.roundTrip("\xfehello");
+
+    var leaving: Player = try .connect(runtime_io, running.address());
+    var left = false;
+    defer if (!left) leaving.deinit();
+    try HeldLookup.entered.waitTimeout(runtime_io, fixtures.millis(5_000));
+    leaving.deinit();
+    left = true;
+    try running.waitForStat(.links_closed, 1);
+    try std.testing.expectEqual(@as(u32, 1), running.proxy.admission.hostname_dials.load(.monotonic));
+    try existing.roundTrip("\xfestill here");
+    HeldLookup.release.set(runtime_io);
+    try fixtures.waitFor(runtime_io, &running.proxy.admission.hostname_dials, 0);
+}
+
+test "a hostname transfer rolls back while resolver cleanup is pending" {
+    var vtable: std.Io.VTable = undefined;
+    const held_io = HeldLookup.wrap(io, &vtable);
+    var rig: Rig = undefined;
+    try rig.start(.{
+        .target_address = try .parse("held.test:19133"),
+        .proxy_io = held_io,
+        .timeout_ms = 2_000,
+        .phase_timeout_ms = 2_000,
+    });
+    defer rig.deinit();
+    defer HeldLookup.release.set(io);
+
+    try rig.transfer(1);
+    try HeldLookup.entered.waitTimeout(io, fixtures.millis(2_000));
+    try rig.waitFor(.transfers_timed_out, 1);
+    try rig.expectOn(&rig.a);
+    try std.testing.expectEqual(@as(u32, 0), rig.b.logins.load(.acquire));
+}
+
+test "hostname dial capacity leaves IP backends available" {
+    var live: Backend = undefined;
+    try live.start(io, .{});
+    defer live.deinit();
+    var config: bifrost.Config = .{ .bind = fixtures.loopback, .max_players = 1 };
+    try config.addBackendAddress(null, try .parse("held.test:19133"));
+    try config.addBackend(null, live.address());
+    var admission = try bifrost.Admission.init(gpa, config.max_players, 0);
+    defer admission.deinit();
+    admission.hostname_dials.store(1, .monotonic);
+    defer admission.hostname_dials.store(0, .monotonic);
+    var running: Running = undefined;
+    try running.start(io, config, .{ .admission = &admission });
+    defer running.deinit();
+
+    var player: Player = try .connect(io, running.address());
+    defer player.deinit();
+    try player.roundTrip("\xfehello");
+    try std.testing.expectEqual(@as(u32, 1), live.connects.load(.acquire));
+}
+
+test "a slow hostname health probe times out without delaying other backends" {
+    var vtable: std.Io.VTable = undefined;
+    const held_io = HeldLookup.wrap(io, &vtable);
+    var live: Backend = undefined;
+    try live.start(io, .{ .players = 1 });
+    defer live.deinit();
+    var config = try fixtures.config(&.{live.address()});
+    try config.addBackendAddress(null, (try hostnameBackend("held.test", 19133)).address);
+    config.health_interval_ms = 200;
+    config.health_timeout_ms = 100;
+    var running: RunningWorkers = undefined;
+    try running.start(held_io, config);
+    defer running.deinit();
+    defer HeldLookup.release.set(io);
+    try HeldLookup.entered.waitTimeout(io, fixtures.millis(5_000));
+    try statusIs(&running, 1, .unhealthy);
+    try expectAdvertised(&running, 1);
+    live.players.store(5, .monotonic);
+    try expectAdvertised(&running, 5);
 }
 
 test "the server list shows the summed players of healthy backends" {

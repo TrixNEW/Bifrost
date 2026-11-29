@@ -49,6 +49,7 @@ pub const Env = struct {
     stats: *Stats,
     scheduler: *Scheduler,
     transport: *const NetherNet,
+    hostname_dials: *Dial.Group,
     observer_pool: ?*bedwire.BufferPool,
     auth: Observer.Auth,
     router: *Router,
@@ -77,7 +78,6 @@ dial: Dial = .{},
 backend_id: Backend.Id = .of(0),
 // The backend holding a place for this player in its player count
 occupied: ?Backend.Id = null,
-dial_task: ?std.Io.Future(void) = null,
 tried: Router.Set = .{},
 pending: PacketQueue,
 observer: ?Observer,
@@ -134,7 +134,7 @@ pub fn destroy(self: *Link) void {
     self.endTransfer(.player_left);
     self.logEnd();
     self.env.events.disconnected(&self.player);
-    self.cancelDial();
+    self.dial.cancel(self.env.io);
     self.dropBackend();
     self.vacate();
     if (self.session) |*session| session.destroy();
@@ -204,26 +204,36 @@ fn logJoin(self: *Link) void {
     log.info("{f} joined {s} from {f}", .{ self.who(), self.env.router.get(self.backend_id).name(), self.address });
 }
 
-pub fn connect(self: *Link) (error{NoBackendAvailable} || std.Io.ConcurrentError)!void {
+pub fn connect(self: *Link) !void {
     defer self.publishState();
-    std.debug.assert(self.dial_task == null and self.backend == null);
-    const span = trace.zone(@src(), "routing");
-    const picked = self.env.router.claim(self.tried, self.tried.count() >= max_dial_attempts);
-    span.end();
-    const id = picked orelse return error.NoBackendAvailable;
-    self.occupied = id;
-    self.tried.add(id);
-    self.backend_id = id;
-    self.env.events.backendSelected(self.player, id.index());
-    self.dial = .{};
-    self.dial_started_ns = clock.ns(self.env.io);
-    const backend = self.env.router.get(id);
-    routing_log.debug("{f} -> {f}, attempt {d}", .{ self.who(), backend.*, self.tried.count() });
-    self.dial_task = try self.env.io.concurrent(Dial.run, .{ &self.dial, self.env.transport, backend, Scheduler.linkNotify(self) });
+    std.debug.assert(!self.dial.pending and self.backend == null);
+    var skip = self.tried;
+    var exhausted = false;
+    while (true) {
+        const span = trace.zone(@src(), "routing");
+        const picked = self.env.router.claim(skip, self.tried.count() >= max_dial_attempts);
+        span.end();
+        const id = picked orelse return if (exhausted) error.TooManyHostnameDials else error.NoBackendAvailable;
+        self.occupied = id;
+        self.dial_started_ns = clock.ns(self.env.io);
+        const backend = self.env.router.get(id);
+        self.dial.start(self.env.io, self.env.hostname_dials, self.env.transport, backend, Scheduler.linkNotify(self)) catch |err| {
+            if (err != error.TooManyHostnameDials) return err;
+            self.vacate();
+            skip.add(id);
+            exhausted = true;
+            continue;
+        };
+        self.tried.add(id);
+        self.backend_id = id;
+        self.env.events.backendSelected(self.player, id.index());
+        routing_log.debug("{f} -> {f}, attempt {d}", .{ self.who(), backend.*, self.tried.count() });
+        return;
+    }
 }
 
 pub fn isFinished(self: *const Link) bool {
-    return self.dial_task == null and self.session == null and self.backend == null;
+    return !self.dial.pending and self.session == null and self.backend == null;
 }
 
 pub fn forwardToBackend(self: *Link, message: NetherNet.Message) !void {
@@ -237,7 +247,7 @@ pub fn forwardToBackend(self: *Link, message: NetherNet.Message) !void {
     }
     if (self.managed) |managed| {
         // Mid-transfer the old backend can be gone already, and the player waits on the target
-        if (self.backend == null and self.dial_task == null and !managed.moving) return error.BackendClosed;
+        if (self.backend == null and !self.dial.pending and !managed.moving) return error.BackendClosed;
         managed.fromPlayer(self.ends(), payload) catch |err| {
             // A send can find the old backend gone before reading it does
             if (self.backend) |*backend| if (!backend.connected() and self.orphan(err)) return;
@@ -257,7 +267,7 @@ pub fn forwardToBackend(self: *Link, message: NetherNet.Message) !void {
         try backend.send(payload);
         self.env.stats.bump(.bytes_to_backend, payload.len);
         self.env.stats.bump(.messages_to_backend, 1);
-    } else if (self.dial_task != null) {
+    } else if (self.dial.pending) {
         try self.pending.push(self.env.gpa, payload);
     } else return error.BackendClosed;
 }
@@ -418,7 +428,7 @@ fn playerGone(self: *Link) void {
     self.env.events.disconnected(&self.player);
     if (self.session) |*session| session.destroy();
     self.session = null;
-    self.cancelDial();
+    self.dial.cancel(self.env.io);
     // What the player sent last is still on its way to the backend
     if (self.backend) |*backend| backend.closeSoon(clock.ms(self.env.io));
     self.pending.clear(self.env.gpa);
@@ -427,11 +437,7 @@ fn playerGone(self: *Link) void {
 
 pub fn service(self: *Link) error{Canceled}!void {
     defer self.publishState();
-    if (self.dial_task) |*task| if (self.dial.finished()) |result| {
-        task.await(self.env.io);
-        self.dial_task = null;
-        self.adopt(result);
-    };
+    if (self.dial.take(self.env.io)) |result| self.adopt(result);
     if (self.session) |*session| if (self.transfer != null and !session.open()) self.endTransfer(.player_left);
     if (self.transfer) |transfer| if (self.session) |*session| switch (try transfer.service(self.transferHost(session))) {
         .running => {},
@@ -772,6 +778,7 @@ fn transferHost(self: *Link, session: *Peer) Transfer.Host {
         .io = self.env.io,
         .stats = self.env.stats,
         .transport = self.env.transport,
+        .hostname_dials = self.env.hostname_dials,
         .managed = self.managed.?,
         .player = session,
         .notify = Scheduler.linkNotify(self),
@@ -884,12 +891,6 @@ fn orphan(self: *Link, err: anyerror) bool {
     return true;
 }
 
-fn cancelDial(self: *Link) void {
-    var task = self.dial_task orelse return;
-    self.dial_task = null;
-    self.dial.cancel(&task, self.env.io);
-}
-
 fn closeIfKicked(self: *Link, managed: *const Managed) void {
     if (managed.player.state != .closing) return;
     self.ending("backend disconnected the player", null);
@@ -908,8 +909,8 @@ fn fail(self: *Link, err: anyerror) void {
 fn closeSession(self: *Link) void {
     if (self.session) |*session| session.closeSoon(clock.ms(self.env.io));
     self.endTransfer(.player_left);
-    if (self.dial_task != null) {
-        self.cancelDial();
+    if (self.dial.pending) {
+        self.dial.cancel(self.env.io);
         self.vacate();
     }
     self.publishState();

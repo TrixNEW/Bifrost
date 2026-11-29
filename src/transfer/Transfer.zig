@@ -34,6 +34,7 @@ pub const Host = struct {
     io: std.Io,
     stats: *Stats,
     transport: *const NetherNet,
+    hostname_dials: *Dial.Group,
     managed: *Managed,
     player: *Peer,
     notify: Notify,
@@ -67,7 +68,6 @@ const Seen = packed struct {
 state: State,
 target: Backend.Id,
 dial: Dial = .{},
-dial_task: ?std.Io.Future(void) = null,
 client: ?Peer = null,
 upstream: Upstream,
 timer: ?std.Io.Future(void) = null,
@@ -109,7 +109,7 @@ pub fn create(host: Host, target: Backend.Id, backend: *const Backend, epoch: St
     };
     errdefer self.world.deinit();
     errdefer self.upstream.deinit();
-    self.dial_task = try host.io.concurrent(Dial.run, .{ &self.dial, host.transport, backend, host.notify });
+    try self.dial.start(host.io, host.hostname_dials, host.transport, backend, host.notify);
     errdefer self.cancelTasks(host.io);
     try self.armTimer(host);
     host.stats.bump(.transfers_started, 1);
@@ -138,9 +138,7 @@ pub fn end(self: *Transfer, io: std.Io, stats: *Stats, event: State.Event) void 
 pub fn service(self: *Transfer, host: Host) error{Canceled}!Result {
     const span = trace.zone(@src(), "transfer");
     defer span.end();
-    if (self.dial_task) |*task| if (self.dial.finished()) |result| {
-        task.await(host.io);
-        self.dial_task = null;
+    if (self.dial.take(host.io)) |result| {
         if (result) |connection| {
             self.client = .init(connection);
             self.client.?.watch(host.notify);
@@ -150,7 +148,7 @@ pub fn service(self: *Transfer, host: Host) error{Canceled}!Result {
             log.debug("Transfer {d} can't reach the target: {t}", .{ self.state.epoch, err });
             self.on(host, .target_failed);
         }
-    };
+    }
     if (self.result != .running) return self.result;
     if (self.timer_fired.swap(false, .acquire)) {
         if (self.state.expired(clock.ns(host.io))) self.on(host, .expired) else self.armTimer(host) catch self.on(host, .target_failed);
@@ -461,7 +459,5 @@ fn wake(io: std.Io, deadline_ns: u64, fired: *std.atomic.Value(bool), notify: No
 fn cancelTasks(self: *Transfer, io: std.Io) void {
     if (self.timer) |*timer| timer.cancel(io);
     self.timer = null;
-    var task = self.dial_task orelse return;
-    self.dial_task = null;
-    self.dial.cancel(&task, io);
+    self.dial.cancel(io);
 }

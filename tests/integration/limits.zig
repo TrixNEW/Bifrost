@@ -3,6 +3,7 @@ const bifrost = @import("bifrost");
 const fixtures = @import("../support/fixtures.zig");
 const managed = @import("../support/managed.zig");
 const bedrock = @import("../support/bedrock.zig");
+const protocol = @import("bedrock_protocol");
 const Rig = @import("../support/rig.zig").Rig;
 
 const Backend = fixtures.Backend;
@@ -323,4 +324,57 @@ test "transfers beyond the per-worker cap are refused" {
     rig.b.hold_spawn.store(false, .release);
     try rig.waitFor(.transfers_committed, 1);
     try rig.expectOn(&rig.b);
+}
+
+fn startPackStream(setup: *ManagedSetup, chunks: u32) !void {
+    try setup.start(struct {
+        fn tune(config: *bifrost.Config) void {
+            config.slow_player_timeout_ms = 300;
+        }
+    }.tune);
+    setup.backend.pack_chunks = chunks;
+}
+
+test "a player downloading packs over a slow link keeps going while it takes data" {
+    const chunks = 80;
+    var setup: ManagedSetup = undefined;
+    try startPackStream(&setup, chunks);
+    defer setup.deinit();
+
+    const player = try managed.Player.connect(io, setup.running.address(), 2);
+    defer player.destroy();
+    try player.login("Steve", "2535400000000001");
+    // About 640 KB/s, far short of draining half the queue inside the timeout but never stalled
+    var received: u32 = 0;
+    var buffer: [64]u8 = undefined;
+    while (received < chunks) {
+        var taken: u32 = 0;
+        {
+            var packets = try player.receive();
+            defer packets.deinit();
+            while (packets.next()) |packet| {
+                if (protocol.registry.packetKind(packet.id) == .resource_pack_chunk_data) taken += 1;
+            }
+        }
+        for (0..taken) |_| {
+            received += 1;
+            try io.sleep(.fromMilliseconds(100), .awake);
+            try player.send(&.{try managed.typedPacket(&buffer, .{ .resource_pack_chunk_request = .{ .resource_name = "pack", .chunk = @intCast(received) } })});
+        }
+    }
+    try std.testing.expect(setup.running.proxy.stats.snapshot().backlog_pauses >= 1);
+    setup.running.stop();
+    try std.testing.expectEqual(@as(u64, 0), setup.running.stats().slow_players);
+}
+
+test "a player that stops taking a pack download is disconnected" {
+    var setup: ManagedSetup = undefined;
+    try startPackStream(&setup, 80);
+    defer setup.deinit();
+
+    const player = try managed.Player.connect(io, setup.running.address(), 2);
+    defer player.destroy();
+    try player.login("Steve", "2535400000000001");
+    try setup.running.waitForStat(.slow_players, 1);
+    try player.awaitClosed();
 }

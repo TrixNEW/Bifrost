@@ -33,6 +33,8 @@ const max_messages_per_turn = 64;
 // Each dial can take a full connect timeout; past this only health-checked backends are tried
 const max_dial_attempts = 3;
 pub const backlog_bytes = NetherNet.backlog_bytes;
+// What a backed up player has to take per slow_player_timeout_ms before play, so a dead or trickling link still ends
+const min_pre_play_progress = 64 * 1024;
 
 pub const Deadlines = struct {
     login_ms: u32,
@@ -98,6 +100,8 @@ next_ready: ?*Link = null,
 stage: Stage = .login,
 stage_since_ms: u64,
 backlogged_since_ms: ?u64 = null,
+// The player's queued and unacknowledged bytes when the slow-player clock last started
+backlog_outstanding: usize = 0,
 player_closed_ms: ?u64 = null,
 dial_started_ns: u64 = 0,
 transfer_started_ns: u64 = 0,
@@ -575,7 +579,13 @@ fn discard(self: *Link, peer: *Peer) void {
 fn pause(self: *Link) void {
     if (self.backlogged_since_ms != null) return;
     self.backlogged_since_ms = clock.ms(self.env.io);
+    self.backlog_outstanding = outstanding(&self.session.?);
     self.env.stats.bump(.backlog_pauses, 1);
+}
+
+// SCTP takes whole messages from the send queue, so on a slow link only the unacknowledged count shows each ack
+fn outstanding(session: *Peer) usize {
+    return session.buffered() +| session.connection.unackedAmount();
 }
 
 fn stalled(self: *Link) bool {
@@ -612,12 +622,20 @@ pub fn checkDeadlines(self: *Link, now_ms: u64) void {
     if (self.backlogged_since_ms) |since| {
         // The backend can be gone by now, and then nothing else clears a stamp the player has since caught up on
         if (now_ms -| since >= deadlines.slow_player_ms and self.playerBacklogged()) {
-            self.env.stats.bump(.slow_players, 1);
-            // Unacknowledged bytes near zero mean SCTP isn't sending at all, a large count that the player isn't acking
-            log.info("{f} didn't drain {d} queued bytes to half in {f}, {d} unacknowledged", .{ self.who(), session.buffered(), Log.elapsed(now_ms -| since), session.connection.unackedAmount() });
-            self.ending("connection too slow to keep up", null);
-            _ = self.disconnect("Connection too slow");
-            return;
+            const left = outstanding(session);
+            const delivered = self.backlog_outstanding -| left;
+            // Before play nothing goes stale while the player waits and each stage has its own deadline, so a slow
+            // link that keeps delivering only has to beat that, not keep up
+            if (delivered >= min_pre_play_progress and self.currentStage() != .playing) {
+                self.backlogged_since_ms = now_ms;
+                self.backlog_outstanding = left;
+            } else {
+                self.env.stats.bump(.slow_players, 1);
+                log.info("{f} didn't drain {d} queued bytes to half in {f}: {d} delivered meanwhile, {d} unacknowledged", .{ self.who(), session.buffered(), Log.elapsed(now_ms -| since), delivered, session.connection.unackedAmount() });
+                self.ending("connection too slow to keep up", null);
+                _ = self.disconnect("Connection too slow");
+                return;
+            }
         }
         self.env.scheduler.schedule(self);
     }

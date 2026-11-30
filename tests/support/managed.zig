@@ -313,6 +313,7 @@ pub const Backend = struct {
         carrier: *net.Server.Client,
     };
 
+    pub const pack_chunk_bytes = 64 * 1024;
     pub const Mode = enum { normal, silent_login, kick_login, silent_stack, kick_packs, welcome, flood, chatter, spawn_first, early_start, double_stack, kick_on_sub_chunk };
     pub const scene_entities = 200;
 
@@ -345,6 +346,8 @@ pub const Backend = struct {
     deflate: bool = false,
     // Rides in the StartGame batch, set it before a player joins
     join_packet: ?[]const u8 = null,
+    // Resource pack chunks streamed right after the pack stack, set it before a player joins
+    pack_chunks: u32 = 0,
     mode: Mode = .normal,
     content: sample.Content = .{},
     chattered_ns: u64 = 0,
@@ -598,6 +601,7 @@ pub const Backend = struct {
         _ = self.admitted.fetchAdd(1, .release);
         const status = try typedPacket(&buffer, .{ .play_status = .{ .status = .loginsuccess } });
         if (self.mode == .silent_stack) return sendFrame(session, carrier, &.{status});
+        if (self.pack_chunks != 0) return self.streamPack(session, carrier, status);
         var stack: [128]u8 = undefined;
         const packs = try sample.packStack(&stack, self.content);
         switch (self.mode) {
@@ -609,6 +613,43 @@ pub const Backend = struct {
             .double_stack => return sendFrame(session, carrier, &.{ status, packs, packs }),
             else => try sendFrame(session, carrier, &.{ status, packs }),
         }
+    }
+
+    // Offers one pack and sends all of it at once, random so compression can't shrink it
+    fn streamPack(self: *Backend, session: *Session, carrier: *net.Server.Client, status: []const u8) !void {
+        var info: [128]u8 = undefined;
+        var data_info: [128]u8 = undefined;
+        try sendFrame(session, carrier, &.{
+            status,
+            try typedPacket(&info, .{ .resource_packs_info = .{
+                .resource_pack_required = true,
+                .has_addon_packs = false,
+                .has_scripts = false,
+                .force_disable_vibrant_visuals = false,
+                .world_template_id_and_version = .{ .pack_uuid = @splat(0), .pack_version = "" },
+                .resource_packs = .empty,
+            } }),
+            try typedPacket(&data_info, .{ .resource_pack_data_info = .{
+                .resource_name = "pack",
+                .chunk_size = pack_chunk_bytes,
+                .number_of_chunks = self.pack_chunks,
+                .file_size = @as(u64, self.pack_chunks) * pack_chunk_bytes,
+                .file_hash = "",
+                .is_premium_pack = false,
+                .pack_type = 1,
+            } }),
+        });
+        const data = try gpa.alloc(u8, pack_chunk_bytes);
+        defer gpa.free(data);
+        self.io.random(data);
+        const packet = try gpa.alloc(u8, pack_chunk_bytes + 64);
+        defer gpa.free(packet);
+        for (0..self.pack_chunks) |i| try sendFrame(session, carrier, &.{try typedPacket(packet, .{ .resource_pack_chunk_data = .{
+            .resource_name = "pack",
+            .chunk_id = @intCast(i),
+            .byte_offset = i * pack_chunk_bytes,
+            .chunk_data = data,
+        } })});
     }
 
     fn handle(self: *Backend, connection: *Connection, carrier: *net.Server.Client, frame: []const u8) !void {

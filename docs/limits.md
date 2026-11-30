@@ -91,9 +91,14 @@ Once 1 MiB is queued for a player behind what SCTP itself holds (up to another 1
 player's backend until the queue drains to half.
 The backend's receive queue then fills and SCTP stops taking from it, so its own flow control slows it down and
 nothing is dropped or reordered. Plugin injections to a peer that far behind get `BUSY`. A player whose queue doesn't
-drain back to half within `slow_player_timeout_ms` (5 s) is disconnected with "Connection too slow", and the log
-line gives the bytes still queued and the bytes SCTP holds unacknowledged. The clock restarts every time the queue
-drains to half, so a resource pack download that keeps refilling it isn't cut off however long it runs.
+drain back to half within `slow_player_timeout_ms` (5 s) is disconnected with "Connection too slow". The clock
+restarts every time the queue drains to half, so a resource pack download that keeps refilling it isn't cut off
+however long it runs. Before the player is in game, a link that still delivers at least 64 KiB per timeout keeps
+going too: nothing it waits for goes stale, and the login, resource pack and join timeouts bound how long it can
+take, so a client too slow for a large pack gets "timed out downloading resource packs" instead. In passthrough
+Bifrost can't see the stages, so there the half-way rule always applies. The disconnect logs the bytes still
+queued, what was delivered meanwhile and what SCTP holds unacknowledged, which tells a stalled transport from a
+slow one.
 
 A backend that falls 1 MiB behind also stops Bifrost reading from its player. The threshold leaves room for
 another full-size frame. The transport wakes a waiting link when its send queue drains to half, and the

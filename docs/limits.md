@@ -96,7 +96,7 @@ restarts every time the queue drains to half, so a resource pack download that k
 however long it runs. Before the player is in game, a link that still delivers at least 64 KiB per timeout keeps
 going too: nothing it waits for goes stale, and the login, resource pack and join timeouts bound how long it can
 take, so a client too slow for a large pack gets "timed out downloading resource packs" instead. In passthrough
-Bifrost can't see the stages, so there the half-way rule always applies. The disconnect logs the bytes still
+Bifrost can't see the stages after login, so there the half-way rule applies. The disconnect logs the bytes still
 queued, what was delivered meanwhile and what SCTP holds unacknowledged, which tells a stalled transport from a
 slow one.
 

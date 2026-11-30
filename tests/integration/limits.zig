@@ -212,6 +212,34 @@ test "a player that stays behind too long is disconnected" {
     try fixtures.waitFor(io, &backend.disconnects, 1);
 }
 
+test "a player in game that takes data too slowly to catch up is disconnected" {
+    const chunk_count = 120;
+    var backend: Backend = undefined;
+    try backend.start(io, .{ .burst_count = chunk_count, .burst_bytes = 64 * 1024 });
+    defer backend.deinit();
+    var proxy_config = try fixtures.config(&.{backend.address()});
+    proxy_config.slow_player_timeout_ms = 300;
+    var running: Running = undefined;
+    try running.start(io, proxy_config, .{});
+    defer running.deinit();
+
+    var player: Player = try .connect(io, running.address());
+    defer player.deinit();
+    try player.roundTrip("\xfehello");
+    try player.send(fixtures.burst);
+    // About 320 KB/s keeps delivering, but only links still loading get to rely on that, so the first sweep past
+    // the timeout ends it
+    for (0..20) |_| {
+        if (running.proxy.stats.snapshot().slow_players == 1) break;
+        _ = player.next(1) catch |err| switch (err) {
+            error.NoMessage => {},
+            else => break,
+        };
+        try io.sleep(.fromMilliseconds(200), .awake);
+    } else return error.WaitTimedOut;
+    try running.waitForStat(.slow_players, 1);
+}
+
 const ManagedSetup = struct {
     keys: bifrost.Keys,
     backend: managed.Backend,
@@ -329,7 +357,7 @@ test "transfers beyond the per-worker cap are refused" {
 fn startPackStream(setup: *ManagedSetup, chunks: u32) !void {
     try setup.start(struct {
         fn tune(config: *bifrost.Config) void {
-            config.slow_player_timeout_ms = 300;
+            config.slow_player_timeout_ms = 1_000;
         }
     }.tune);
     setup.backend.pack_chunks = chunks;
@@ -344,7 +372,7 @@ test "a player downloading packs over a slow link keeps going while it takes dat
     const player = try managed.Player.connect(io, setup.running.address(), 2);
     defer player.destroy();
     try player.login("Steve", "2535400000000001");
-    // About 640 KB/s, far short of draining half the queue inside the timeout but never stalled
+    // About 430 KB/s, short of draining half the queue inside the timeout but never stalled
     var received: u32 = 0;
     var buffer: [64]u8 = undefined;
     while (received < chunks) {
@@ -358,7 +386,7 @@ test "a player downloading packs over a slow link keeps going while it takes dat
         }
         for (0..taken) |_| {
             received += 1;
-            try io.sleep(.fromMilliseconds(100), .awake);
+            try io.sleep(.fromMilliseconds(150), .awake);
             try player.send(&.{try managed.typedPacket(&buffer, .{ .resource_pack_chunk_request = .{ .resource_name = "pack", .chunk = @intCast(received) } })});
         }
     }

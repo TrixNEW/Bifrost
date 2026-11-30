@@ -509,6 +509,9 @@ fn pumpBackend(self: *Link) void {
     }
     const span = trace.zone(@src(), "backend io");
     defer span.end();
+    // Drained to half, so the next pause starts a fresh clock at the full mark. A pack download refills past half
+    // every turn, and keeping the old stamp then would time out a player who is keeping up.
+    if (self.backlogged_since_ms != null and !self.playerBacklogged()) self.backlogged_since_ms = null;
     var drained = false;
     var paused = false;
     for (0..max_messages_per_turn) |_| {
@@ -536,7 +539,6 @@ fn pumpBackend(self: *Link) void {
     if (self.transfer) |transfer| if (self.session) |*session| transfer.syncClient(self.transferHost(session)) catch |err| return self.fail(err);
     // Only a player who is behind starts the slow-player clock
     if (paused and self.playerBacklogged()) return self.pause();
-    self.backlogged_since_ms = null;
     // A full transfer hold empties on the client's ack, which runs this again
     if (paused and self.holdFull()) return self.env.stats.bump(.hold_pauses, 1);
     if (!drained) self.env.scheduler.schedule(self);
@@ -611,6 +613,8 @@ pub fn checkDeadlines(self: *Link, now_ms: u64) void {
         // The backend can be gone by now, and then nothing else clears a stamp the player has since caught up on
         if (now_ms -| since >= deadlines.slow_player_ms and self.playerBacklogged()) {
             self.env.stats.bump(.slow_players, 1);
+            // Unacknowledged bytes near zero mean SCTP isn't sending at all, a large count that the player isn't acking
+            log.info("{f} didn't drain {d} queued bytes to half in {f}, {d} unacknowledged", .{ self.who(), session.buffered(), Log.elapsed(now_ms -| since), session.connection.unackedAmount() });
             self.ending("connection too slow to keep up", null);
             _ = self.disconnect("Connection too slow");
             return;

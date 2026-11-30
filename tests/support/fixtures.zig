@@ -160,10 +160,12 @@ pub const Backend = struct {
         _ = self.received.fetchAdd(1, .release);
         if (std.mem.eql(u8, payload, kick)) return client.close();
         if (std.mem.eql(u8, payload, burst)) {
-            var buffer: [64 * 1024]u8 = @splat(0xfe);
+            const buffer = try gpa.alloc(u8, self.burst_bytes);
+            defer gpa.free(buffer);
+            @memset(buffer, 0xfe);
             for (0..self.burst_count) |i| {
                 std.mem.writeInt(u32, buffer[1..5], @intCast(i), .little);
-                try client.send(buffer[0..self.burst_bytes]);
+                try client.send(buffer);
             }
             return;
         }

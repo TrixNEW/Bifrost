@@ -139,6 +139,58 @@ test "a player that falls behind pauses its backend instead of losing packets" {
     try std.testing.expectEqual(@as(u64, 0), running.stats().slow_players);
 }
 
+test "players reading long streams slower than they arrive keep their connections" {
+    const chunk_count = 120;
+    const request = "\xfechunk?";
+    var backend: Backend = undefined;
+    try backend.start(io, .{ .burst_count = chunk_count, .burst_bytes = 64 * 1024 });
+    defer backend.deinit();
+    var proxy_config = try fixtures.config(&.{backend.address()});
+    proxy_config.slow_player_timeout_ms = 1_000;
+    var running: Running = undefined;
+    try running.start(io, proxy_config, .{});
+    defer running.deinit();
+
+    var players: [4]Player = undefined;
+    var connected: usize = 0;
+    defer for (players[0..connected]) |*player| player.deinit();
+    for (&players) |*player| {
+        player.* = try .connect(io, running.address());
+        connected += 1;
+        try player.roundTrip("\xfehello");
+    }
+    for (&players) |*player| try player.send(fixtures.burst);
+    // Each takes a 64 KiB chunk every 40 ms, about 1.6 MB/s: the proxy queue refills past half every turn for
+    // several seconds, as in a pack download, yet drains to half well inside the timeout each time. The requests
+    // wake the worker at times of their own, as a client's chunk requests do.
+    var next: [players.len]u32 = @splat(0);
+    var due_ms: [players.len]i64 = @splat(0);
+    var finished: usize = 0;
+    const started = std.Io.Clock.awake.now(io);
+    while (finished < players.len) {
+        const now_ms = started.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds();
+        if (now_ms > 60_000) return error.WaitTimedOut;
+        for (&players, &next, &due_ms) |*player, *count, *due| {
+            if (count.* == chunk_count) continue;
+            try player.send(request);
+            if (now_ms < due.*) continue;
+            const payload = player.next(1) catch |err| switch (err) {
+                error.NoMessage => continue,
+                else => return err,
+            };
+            if (std.mem.eql(u8, payload, request)) continue;
+            try std.testing.expectEqual(count.*, std.mem.readInt(u32, payload[1..5], .little));
+            count.* += 1;
+            due.* = now_ms + 40;
+            if (count.* == chunk_count) finished += 1;
+        }
+        try io.sleep(.fromMilliseconds(20), .awake);
+    }
+    try std.testing.expect(running.proxy.stats.snapshot().backlog_pauses >= 2 * players.len);
+    running.stop();
+    try std.testing.expectEqual(@as(u64, 0), running.stats().slow_players);
+}
+
 test "a player that stays behind too long is disconnected" {
     var backend: Backend = undefined;
     try backend.start(io, .{ .burst_count = burst_count, .burst_bytes = 2048 });

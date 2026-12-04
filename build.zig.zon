@@ -5,8 +5,8 @@
     .minimum_zig_version = "0.17.0",
     .dependencies = .{
         .nethernet = .{
-            .url = "git+https://github.com/Bedrock-Phanatics/nethernet-zig#f9170ab1a7068bc57e35a3561e6b277a5c044103",
-            .hash = "nethernet-1.12.2-dprTqAAzDQDe_zCMSd-2DyDNnflyoWByBPNuiawlQuBh",
+            .url = "git+https://github.com/Bedrock-Phanatics/nethernet-zig#020549931f396f1fd4055bd46a293a5d28d32eb4",
+            .hash = "nethernet-1.14.0-dprTqMyPDgAH7KfU5_Qu3GpmS3FoC3_TP8visrIyhHVF",
         },
         .bedwire = .{
             .url = "git+https://github.com/Bedrock-Phanatics/bedwire#224dff9bb6bdb456736d8fcabe4746c5efbb4c9c",

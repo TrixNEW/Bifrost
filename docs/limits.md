@@ -46,7 +46,7 @@ their link, so they never take a new slot or count as a new connection.
 address, an abandoned login 3 and a failed one 7, and a point decays each second. An address that reaches 32
 points is blocked for `block_ms`. An address someone verified a login from in the last 30 minutes is trusted:
 its score halves with each verified login and always uses the normal bar, so one bad client behind a shared NAT
-or CGNAT doesn't lock out the rest. The table holds 4096 addresses and gives up the stalest unblocked, untrusted
+or CGNAT has to fail far more often before it locks out the rest. The table holds 4096 addresses and gives up the stalest unblocked, untrusted
 one when full, so a flood of spoofed or rotating addresses can't grow it. Loopback is never scored.
 A blocked address is refused once its connection is up, before anything is read from it, so it still costs a
 NetherNet handshake; the signaling limits below bound that.

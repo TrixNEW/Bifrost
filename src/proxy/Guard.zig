@@ -74,7 +74,7 @@ pub fn strike(self: *Guard, key: Key, kind: Strike, level: Level, now_ms: u64) b
         .failed => 7,
     };
     entry.score = @min(max_score, entry.score + points);
-    // An address players verify from keeps the normal bar, so one bad client behind a shared NAT can't lock out the rest
+    // An address players verify from keeps the normal bar, so a bad client behind a shared NAT takes far longer to lock out the rest
     const bar = if (entry.trusted_until_ms > now_ms) threshold(.normal) else threshold(level);
     if (entry.score < bar or entry.blocked_until_ms > now_ms) return false;
     entry.blocked_until_ms = now_ms + self.block_ms;

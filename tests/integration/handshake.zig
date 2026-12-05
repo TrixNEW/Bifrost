@@ -126,6 +126,41 @@ test "verify mode rejects a bad login before it reaches the backend" {
     try std.testing.expectEqual(@as(u64, 1), counters.failed.load(.monotonic));
 }
 
+test "a throttled passthrough login doesn't count against the player's address" {
+    var keys = try managed.keySet();
+    defer keys.deinit();
+    var frames: bedrock.Frames = try .init(bedrock.current_version);
+    defer frames.deinit();
+    var backend: Backend = undefined;
+    var replies: [5][]const u8 = @splat(frames.settings);
+    try backend.start(io, .{ .replies = &replies });
+    defer backend.deinit();
+    var config = try fixtures.config(&.{backend.address()});
+    config.logins_per_second = 1;
+    var running: Running = undefined;
+    try running.start(io, config, .{ .auth = .{ .verify = &keys } });
+    defer running.deinit();
+
+    var players: [5]Player = undefined;
+    var connected: usize = 0;
+    defer for (players[0..connected]) |*player| player.deinit();
+    for (&players, 0..) |*player, i| {
+        player.* = try .connectAs(io, running.address(), try managed.proxyKey(@intCast(2 + i)));
+        connected += 1;
+        try player.send(frames.request);
+        try player.expect(frames.settings);
+    }
+    for (&players) |*player| try player.send(frames.login);
+    for (&players) |*player| try player.awaitClosed();
+
+    running.stop();
+    const stats = running.stats();
+    try std.testing.expect(stats.logins_throttled >= 1);
+    const counters = &running.proxy.admission.counters;
+    try std.testing.expectEqual(stats.logins_rejected, counters.failed.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 0), counters.passed.load(.monotonic));
+}
+
 // Without Minecraft encryption a sniffed Login would otherwise let anyone in as that player
 test "verify mode only accepts a login signed with the key the connection proved" {
     var keys = try managed.keySet();
@@ -159,6 +194,11 @@ test "verify mode only accepts a login signed with the key the connection proved
     const stats = running.stats();
     try std.testing.expectEqual(@as(u64, 1), stats.logins_rejected);
     try std.testing.expectEqual(@as(u64, 1), stats.logins_verified);
+    const counters = &running.proxy.admission.counters;
+    try std.testing.expectEqual(@as(u64, 1), counters.passed.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 1), counters.verified.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 1), counters.failed.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 0), counters.incomplete.load(.monotonic));
 }
 
 test "verify mode fails closed when the handshake can't be followed" {

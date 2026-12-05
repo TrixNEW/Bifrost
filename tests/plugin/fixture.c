@@ -63,6 +63,8 @@ BIFROST_EXPORT size_t bifrost_fixture_layout(uint64_t *out, size_t capacity) {
     FIELD(bifrost_event, worker);
     FIELD(bifrost_event, phase);
     FIELD(bifrost_event, previous_phase);
+    FIELD(bifrost_event, protection);
+    FIELD(bifrost_event, previous_protection);
     SIZE(bifrost_transfer_decision);
     FIELD(bifrost_transfer_decision, struct_size);
     FIELD(bifrost_transfer_decision, action);
@@ -147,6 +149,7 @@ BIFROST_EXPORT size_t bifrost_fixture_layout(uint64_t *out, size_t capacity) {
     FIELD(bifrost_host, find_player);
     FIELD(bifrost_host, list_players);
     FIELD(bifrost_host, player_account);
+    FIELD(bifrost_host, security_stats);
     SIZE(bifrost_plugin);
     FIELD(bifrost_plugin, struct_size);
     FIELD(bifrost_plugin, abi_version);

@@ -14,7 +14,7 @@ extern "C" {
    The full contract is in docs/plugin-abi.md. */
 
 #define BIFROST_ABI_VERSION 1u
-#define BIFROST_API_REVISION 9u
+#define BIFROST_API_REVISION 10u
 #define BIFROST_NO_BACKEND UINT32_MAX
 #define BIFROST_NO_WORKER UINT32_MAX
 
@@ -98,6 +98,25 @@ typedef struct bifrost_player_account {
     uint32_t available;
     int64_t playfab_created_s;
 } bifrost_player_account;
+
+typedef uint32_t bifrost_protection_level;
+enum { BIFROST_PROTECTION_NORMAL, BIFROST_PROTECTION_ELEVATED, BIFROST_PROTECTION_SEVERE };
+typedef uint32_t bifrost_protection_mode;
+enum { BIFROST_PROTECTION_MODE_OFF, BIFROST_PROTECTION_MODE_MONITOR, BIFROST_PROTECTION_MODE_ENFORCE };
+typedef uint32_t bifrost_protection_cause;
+enum { BIFROST_PROTECTION_CAUSE_NONE, BIFROST_PROTECTION_CAUSE_PENDING, BIFROST_PROTECTION_CAUSE_WORKERS, BIFROST_PROTECTION_CAUSE_QUEUES, BIFROST_PROTECTION_CAUSE_FAILURES, BIFROST_PROTECTION_CAUSE_SIGNALING };
+
+/* Revision 10. Bifrost's admission and attack state; counters run from startup */
+typedef struct bifrost_security_stats {
+    uint32_t struct_size;
+    bifrost_protection_level level;
+    bifrost_protection_mode mode;
+    bifrost_protection_cause cause;
+    uint32_t players, pending_logins, max_pending_logins;
+    uint32_t tracked_addresses, blocked_addresses, trusted_addresses;
+    uint64_t admitted, refused, refused_blocked, refused_overloaded, refused_pending, would_refuse;
+    uint64_t logins_passed, logins_verified, incomplete_logins, failed_logins, blocks, displaced_sessions;
+} bifrost_security_stats;
 
 typedef struct bifrost_login_hints {
     uint32_t device_len, client_len, self_len, address_len;
@@ -252,7 +271,10 @@ enum {
     BIFROST_EVENT_TRANSFER_FAILED = 7,
     BIFROST_EVENT_TRANSFER_COMPLETED = 8,
     BIFROST_EVENT_CONNECTION_PHASE_CHANGED = 9,
+    /* Revision 10, worker 0: the attack protection level changed, see protection and previous_protection */
+    BIFROST_EVENT_PROTECTION_CHANGED = 10,
 };
+
 
 typedef uint32_t bifrost_transfer_failure;
 enum {
@@ -277,6 +299,9 @@ typedef struct bifrost_event {
     uint32_t worker;
     bifrost_connection_phase phase;
     bifrost_connection_phase previous_phase;
+    /* Revision 10, read only when struct_size covers them */
+    bifrost_protection_level protection;
+    bifrost_protection_level previous_protection;
 } bifrost_event;
 
 typedef uint32_t bifrost_transfer_action;
@@ -467,6 +492,8 @@ typedef struct bifrost_host {
     bifrost_status (*list_players)(void *context, bifrost_player *out, size_t capacity, size_t *total) BIFROST_NOEXCEPT;
     /* Revision 9, any thread: copies what fits in capacity (at least 8 bytes) and sets out->struct_size to what it wrote. Only a Microsoft-verified login fills it */
     bifrost_status (*player_account)(void *context, bifrost_player player, bifrost_player_account *out, size_t capacity) BIFROST_NOEXCEPT;
+    /* Revision 10, any thread: copies what fits in capacity (at least 16 bytes) and sets out->struct_size to what it wrote */
+    bifrost_status (*security_stats)(void *context, bifrost_security_stats *out, size_t capacity) BIFROST_NOEXCEPT;
 } bifrost_host;
 
 /* Older hosts have a shorter table, so use this instead of sizeof */

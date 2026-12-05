@@ -103,6 +103,13 @@ public:
         return account;
     }
 
+    std::optional<bifrost_security_stats> security_stats() const noexcept {
+        if (!BIFROST_HOST_HAS(raw_, security_stats)) return std::nullopt;
+        bifrost_security_stats stats{};
+        if (raw_->security_stats(raw_->context, &stats, sizeof(stats)) != BIFROST_STATUS_OK) return std::nullopt;
+        return stats;
+    }
+
     std::optional<bifrost_player> find_player(std::string_view name_or_xuid) const noexcept {
         if (!BIFROST_HOST_HAS(raw_, find_player)) return std::nullopt;
         bifrost_player player{};

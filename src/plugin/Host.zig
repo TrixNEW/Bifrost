@@ -50,6 +50,7 @@ pub fn table(loaded: *Loaded) abi.Host {
         .find_player = hostFindPlayer,
         .list_players = hostListPlayers,
         .player_account = hostPlayerAccount,
+        .security_stats = hostSecurityStats,
     };
 }
 
@@ -76,6 +77,18 @@ fn hostPlayerAccount(context: *anyopaque, player: abi.Player, out: ?*abi.PlayerA
     const len = @min(capacity, @sizeOf(abi.PlayerAccount));
     account.struct_size = @intCast(len);
     @memcpy(@as([*]u8, @ptrCast(result))[0..len], std.mem.asBytes(&account)[0..len]);
+    return .ok;
+}
+
+fn hostSecurityStats(context: *anyopaque, out: ?*abi.SecurityStats, capacity: usize) callconv(.c) abi.Status {
+    const result = out orelse return .invalid_argument;
+    if (capacity < @offsetOf(abi.SecurityStats, "players")) return .invalid_argument;
+    const security = from(context).owner.security orelse return .unsupported;
+    var stats: abi.SecurityStats = .{};
+    security.read(security.context, &stats);
+    const len = @min(capacity, @sizeOf(abi.SecurityStats));
+    stats.struct_size = @intCast(len);
+    @memcpy(@as([*]u8, @ptrCast(result))[0..len], std.mem.asBytes(&stats)[0..len]);
     return .ok;
 }
 

@@ -179,6 +179,13 @@ injection_bytes: std.atomic.Value(u32) = .init(0),
 // Set while plugins load, before any worker reads it
 tracking: Tracking = .{},
 admission: ?*Loaded = null,
+security: ?Security = null,
+
+/// Where security_stats reads from; set before the workers start.
+pub const Security = struct {
+    context: *anyopaque,
+    read: *const fn (context: *anyopaque, out: *abi.SecurityStats) void,
+};
 
 pub fn init(gpa: std.mem.Allocator, backends: []const Backend, options: Options) !Plugins {
     if (options.task_threads == 0 or options.task_threads > Pool.max_threads) return error.InvalidOptions;

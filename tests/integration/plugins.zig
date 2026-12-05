@@ -511,6 +511,7 @@ test "the C header matches the Zig ABI" {
         .{ abi.PlayerState, header.bifrost_player_state },
         .{ abi.PlayerInfo, header.bifrost_player_info },
         .{ abi.PlayerAccount, header.bifrost_player_account },
+        .{ abi.SecurityStats, header.bifrost_security_stats },
         .{ abi.LoginHints, header.bifrost_login_hints },
         .{ abi.NetworkStats, header.bifrost_network_stats },
         .{ abi.Vec3, header.bifrost_vec3 },
@@ -543,6 +544,9 @@ test "the C header matches the Zig ABI" {
     try expectConstants(abi.SessionMode, "BIFROST_MODE_");
     try expectConstants(abi.ConnectionPhase, "BIFROST_CONNECTION_PHASE_");
     try expectConstants(abi.TransferState, "BIFROST_TRANSFER_STATE_");
+    try expectConstants(abi.ProtectionLevel, "BIFROST_PROTECTION_");
+    try expectConstants(abi.ProtectionMode, "BIFROST_PROTECTION_MODE_");
+    try expectConstants(abi.ProtectionCause, "BIFROST_PROTECTION_CAUSE_");
     try expectConstants(abi.PositionSource, "BIFROST_POSITION_");
     try expectConstants(abi.AttributeKind, "BIFROST_ATTRIBUTE_");
     try std.testing.expectEqual(abi.AttributeKind.count, header.BIFROST_ATTRIBUTE_COUNT);

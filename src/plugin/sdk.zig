@@ -4,6 +4,7 @@ pub const abi = @import("abi.zig");
 pub const Player = abi.Player;
 pub const PlayerInfo = abi.PlayerInfo;
 pub const PlayerAccount = abi.PlayerAccount;
+pub const SecurityStats = abi.SecurityStats;
 pub const NetworkStats = abi.NetworkStats;
 pub const NetworkMetric = abi.NetworkMetric;
 pub const Gameplay = abi.Gameplay;
@@ -172,6 +173,14 @@ pub const Host = struct {
         var account: PlayerAccount = .{};
         try check(self.raw.player_account(self.raw.context, player, &account, @sizeOf(PlayerAccount)));
         return account;
+    }
+
+    /// Admission and attack state, from any thread.
+    pub fn securityStats(self: Host) Error!SecurityStats {
+        if (!self.raw.has(.security_stats)) return error.Unsupported;
+        var stats: SecurityStats = .{};
+        try check(self.raw.security_stats(self.raw.context, &stats, @sizeOf(SecurityStats)));
+        return stats;
     }
 
     pub fn findPlayer(self: Host, name_or_xuid: []const u8) Error!Player {

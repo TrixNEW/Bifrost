@@ -103,6 +103,11 @@ pub fn stateChanged(self: Events, player: abi.Player, state: abi.PlayerState) vo
     }, null);
 }
 
+pub fn protectionChanged(self: Events, level: abi.ProtectionLevel, previous: abi.ProtectionLevel) void {
+    const plugins = self.plugins orelse return;
+    plugins.emit(&.{ .kind = .protection_changed, .protection = level, .previous_protection = previous, .worker = self.worker }, null);
+}
+
 fn live(self: Events, player: abi.Player) ?*Plugins {
     if (player.id == 0) return null;
     return self.plugins;

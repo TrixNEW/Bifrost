@@ -11,13 +11,16 @@ pub const max_manifest_bytes = 4096;
 pub const ManifestFn = *const fn (out: ?*Str) callconv(.c) Status;
 pub const no_backend: u32 = std.math.maxInt(u32);
 pub const no_worker: u32 = std.math.maxInt(u32);
-pub const api_revision: u32 = 9;
+pub const api_revision: u32 = 10;
 
 pub const ConnectionState = enum(u32) { connected, closing, disconnected, _ };
 pub const AuthenticationState = enum(u32) { pending, authenticated, disabled, unavailable, rejected, _ };
 pub const SessionMode = enum(u32) { passthrough, managed, _ };
 pub const ConnectionPhase = enum(u32) { unknown, settings, login, handshake, resource_packs, joining, in_game, closing, disconnected, _ };
 pub const TransferState = enum(u32) { none, requested, dialing, logging_in, joining, preparing_client, syncing_client, closing_source, _ };
+pub const ProtectionLevel = enum(u32) { normal, elevated, severe, _ };
+pub const ProtectionMode = enum(u32) { off, monitor, enforce, _ };
+pub const ProtectionCause = enum(u32) { none, pending, workers, queues, failures, signaling, _ };
 
 pub const PlayerState = extern struct {
     backend: u32 = no_backend,
@@ -51,6 +54,32 @@ pub const PlayerAccount = extern struct {
 };
 
 pub const account_playfab_created: u32 = 1 << 0;
+
+/// Bifrost's own admission and attack state. Counters run from startup; Bifrost fills what the caller's buffer holds.
+pub const SecurityStats = extern struct {
+    struct_size: u32 = @sizeOf(SecurityStats),
+    level: ProtectionLevel = .normal,
+    mode: ProtectionMode = .off,
+    cause: ProtectionCause = .none,
+    players: u32 = 0,
+    pending_logins: u32 = 0,
+    max_pending_logins: u32 = 0,
+    tracked_addresses: u32 = 0,
+    blocked_addresses: u32 = 0,
+    trusted_addresses: u32 = 0,
+    admitted: u64 = 0,
+    refused: u64 = 0,
+    refused_blocked: u64 = 0,
+    refused_overloaded: u64 = 0,
+    refused_pending: u64 = 0,
+    would_refuse: u64 = 0,
+    logins_passed: u64 = 0,
+    logins_verified: u64 = 0,
+    incomplete_logins: u64 = 0,
+    failed_logins: u64 = 0,
+    blocks: u64 = 0,
+    displaced_sessions: u64 = 0,
+};
 
 pub const LoginHints = extern struct {
     device_len: u32 = 0,
@@ -244,9 +273,10 @@ pub const EventKind = enum(u32) {
     transfer_failed,
     transfer_completed,
     connection_phase_changed,
+    protection_changed,
     _,
 
-    pub const count = 10;
+    pub const count = 11;
 };
 
 pub const TransferFailure = enum(u32) {
@@ -272,6 +302,8 @@ pub const Event = extern struct {
     worker: u32 = no_worker,
     phase: ConnectionPhase = .unknown,
     previous_phase: ConnectionPhase = .unknown,
+    protection: ProtectionLevel = .normal,
+    previous_protection: ProtectionLevel = .normal,
 };
 
 pub const TransferAction = enum(u32) { proceed, cancel, redirect, hold_login, _ };
@@ -431,6 +463,7 @@ pub const Host = extern struct {
     find_player: *const fn (context: *anyopaque, name_or_xuid: Str, out: ?*Player) callconv(.c) Status,
     list_players: *const fn (context: *anyopaque, out: ?[*]Player, capacity: usize, total: ?*usize) callconv(.c) Status,
     player_account: *const fn (context: *anyopaque, player: Player, out: ?*PlayerAccount, capacity: usize) callconv(.c) Status,
+    security_stats: *const fn (context: *anyopaque, out: ?*SecurityStats, capacity: usize) callconv(.c) Status,
 
     pub fn has(self: *const Host, comptime field: std.meta.FieldEnum(Host)) bool {
         const name = @tagName(field);

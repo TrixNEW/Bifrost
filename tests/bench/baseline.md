@@ -1606,6 +1606,8 @@ managed player and checks a per-turn byte cap, and managed backends are dialed a
 | 8 KiB 8x32 managed relayed | 1392 | 1760 |
 
 Everything moved within run-to-run noise; the one passthrough outlier came back on the second run. The deferred dial
-doesn't lengthen a managed join because the dial used to wait for the login anyway. The bench driver used to log
+does lengthen a managed join: the backend's ICE, DTLS and SCTP setup used to overlap the client's settings and login
+round trips and now starts after verification. On loopback those round trips are too short for the bench to show
+it; over a real network expect about one `bifrost_backend_dial_seconds` more per managed join. The bench driver used to log
 every player in as one XUID, which the new one-session-per-account rule turns into evictions, so each bench player
 now has its own. Tests: Windows Debug and Linux (WSL2) Debug 393 of 396 each (3 skipped).

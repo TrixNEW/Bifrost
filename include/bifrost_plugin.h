@@ -492,7 +492,8 @@ typedef struct bifrost_host {
     bifrost_status (*list_players)(void *context, bifrost_player *out, size_t capacity, size_t *total) BIFROST_NOEXCEPT;
     /* Revision 9, any thread: copies what fits in capacity (at least 8 bytes) and sets out->struct_size to what it wrote. Only a Microsoft-verified login fills it */
     bifrost_status (*player_account)(void *context, bifrost_player player, bifrost_player_account *out, size_t capacity) BIFROST_NOEXCEPT;
-    /* Revision 10, any thread: copies what fits in capacity (at least 16 bytes) and sets out->struct_size to what it wrote */
+    /* Revision 10, any thread from PROXY_STARTED on: copies what fits in capacity (at least 16 bytes) and sets
+       out->struct_size to what it wrote */
     bifrost_status (*security_stats)(void *context, bifrost_security_stats *out, size_t capacity) BIFROST_NOEXCEPT;
 } bifrost_host;
 

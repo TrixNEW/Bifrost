@@ -436,8 +436,8 @@ API revision 10 adds `security_stats(out, capacity)`, safe from any thread, and 
 Bifrost enforces admission and attack protection itself ([limits.md](limits.md#protection)); plugins observe it and
 never decide it. Check `BIFROST_HOST_HAS(host, security_stats)` and pass a `bifrost_security_stats` with
 `sizeof(*out)`. Bifrost copies what fits in `capacity` (at least the first 16 bytes, else `INVALID_ARGUMENT`) and
-sets `struct_size` to the bytes written. It returns `UNSUPPORTED` when the host has no admission to read, such as a
-proxy embedded without `Workers`. `level`, `mode` and `cause` use the `BIFROST_PROTECTION_*` constants; the counts are
+sets `struct_size` to the bytes written. It returns `UNSUPPORTED` before `PROXY_STARTED` and when the host has no
+admission to read, such as a proxy embedded without `Workers`. `level`, `mode` and `cause` use the `BIFROST_PROTECTION_*` constants; the counts are
 the current state and the 64-bit counters run from startup.
 
 `PROTECTION_CHANGED` fires on worker 0 with `protection` and `previous_protection` set and no player. Read them only

@@ -83,7 +83,10 @@ fn hostPlayerAccount(context: *anyopaque, player: abi.Player, out: ?*abi.PlayerA
 fn hostSecurityStats(context: *anyopaque, out: ?*abi.SecurityStats, capacity: usize) callconv(.c) abi.Status {
     const result = out orelse return .invalid_argument;
     if (capacity < @offsetOf(abi.SecurityStats, "players")) return .invalid_argument;
-    const security = from(context).owner.security orelse return .unsupported;
+    const owner = from(context).owner;
+    // Workers set it before they start, and a plugin thread may call this any time after init
+    if (!owner.started.load(.acquire)) return .unsupported;
+    const security = owner.security orelse return .unsupported;
     var stats: abi.SecurityStats = .{};
     security.read(security.context, &stats);
     const len = @min(capacity, @sizeOf(abi.SecurityStats));

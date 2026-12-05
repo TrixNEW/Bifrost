@@ -2014,3 +2014,65 @@ test "backend health exposes the routing cache without probing from callbacks" {
         }
     }
 }
+
+const SecurityPlugin = struct {
+    var host: *const abi.Host = undefined;
+    var during_init: abi.Status = .ok;
+    var level: std.atomic.Value(u32) = .init(99);
+    var previous: std.atomic.Value(u32) = .init(99);
+
+    fn init(api: *const abi.Host, plugin: *abi.Plugin) callconv(.c) abi.Status {
+        host = api;
+        plugin.name = .of("security");
+        plugin.plugin_version = .of("1");
+        plugin.capabilities = .{ .events = true };
+        var stats: abi.SecurityStats = .{};
+        during_init = api.security_stats(api.context, &stats, @sizeOf(abi.SecurityStats));
+        return api.subscribe(api.context, .protection_changed, changed, null);
+    }
+
+    fn changed(_: ?*anyopaque, event: *const abi.Event, _: ?*abi.TransferDecision) callconv(.c) void {
+        previous.store(@backingInt(event.previous_protection), .release);
+        level.store(@backingInt(event.protection), .release);
+    }
+};
+
+test "plugins read the protection state and hear when its level changes" {
+    SecurityPlugin.level.store(99, .release);
+    var plugins: bifrost.Plugins = try .init(gpa, &.{}, .{});
+    defer plugins.deinit();
+    try plugins.add(SecurityPlugin.init, null);
+    try std.testing.expectEqual(abi.Status.unsupported, SecurityPlugin.during_init);
+    var backend: fixtures.Backend = undefined;
+    try backend.start(io, .{});
+    defer backend.deinit();
+    var running: fixtures.Running = undefined;
+    try running.start(io, try fixtures.config(&.{backend.address()}), .{ .plugins = &plugins });
+    defer running.deinit();
+    var player: fixtures.Player = try .connect(io, running.address());
+    defer player.deinit();
+    try player.roundTrip("\xfehello");
+
+    const host = SecurityPlugin.host;
+    var stats: abi.SecurityStats = .{};
+    try std.testing.expectEqual(abi.Status.ok, host.security_stats(host.context, &stats, @sizeOf(abi.SecurityStats)));
+    try std.testing.expectEqual(@as(u32, @sizeOf(abi.SecurityStats)), stats.struct_size);
+    try std.testing.expectEqual(abi.ProtectionMode.monitor, stats.mode);
+    try std.testing.expectEqual(@as(u32, 1), stats.players);
+    try std.testing.expectEqual(@as(u64, 1), stats.admitted);
+    // A caller built against a shorter layout gets only what it has room for
+    var short: abi.SecurityStats = .{ .players = 77 };
+    try std.testing.expectEqual(abi.Status.ok, host.security_stats(host.context, &short, 16));
+    try std.testing.expectEqual(@as(u32, 16), short.struct_size);
+    try std.testing.expectEqual(@as(u32, 77), short.players);
+    try std.testing.expectEqual(abi.Status.invalid_argument, host.security_stats(host.context, &short, 8));
+
+    running.proxy.admission.level.store(.elevated, .monotonic);
+    running.proxy.scheduler.wake.set(io);
+    for (0..500) |_| {
+        if (SecurityPlugin.level.load(.acquire) != 99) break;
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+    try std.testing.expectEqual(@backingInt(abi.ProtectionLevel.elevated), SecurityPlugin.level.load(.acquire));
+    try std.testing.expectEqual(@backingInt(abi.ProtectionLevel.normal), SecurityPlugin.previous.load(.acquire));
+}

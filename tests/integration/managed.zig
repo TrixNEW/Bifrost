@@ -370,20 +370,21 @@ test "an allocation failure anywhere in a managed login fails cleanly" {
     const proxy_config = try managed.config(&.{backend.address()});
 
     var counting: FailOnce = .{ .child = gpa, .fail_at = std.math.maxInt(usize) };
-    try std.testing.expect(try playThrough(&counting, proxy_config, options));
+    // The backend dial starts once the login is verified, which slow Debug builds can stretch past a second
+    try std.testing.expect(try playThrough(&counting, proxy_config, options, 10_000));
     for (0..counting.allocations()) |fail_at| {
         var failing: FailOnce = .{ .child = gpa, .fail_at = fail_at };
-        _ = try playThrough(&failing, proxy_config, options);
+        _ = try playThrough(&failing, proxy_config, options, 1_000);
     }
 }
 
-fn playThrough(allocator: *FailOnce, proxy_config: bifrost.Config, options: Running.Options) !bool {
+fn playThrough(allocator: *FailOnce, proxy_config: bifrost.Config, options: Running.Options, timeout_ms: i64) !bool {
     var running: Running = undefined;
     running.startWith(io, allocator.allocator(), proxy_config, options) catch return false;
     defer running.deinit();
     const player = managed.Player.connect(io, running.address(), 2) catch return false;
     defer player.destroy();
-    player.timeout_ms = 1_000;
+    player.timeout_ms = timeout_ms;
     player.login("Steve", "2535400000000001") catch return false;
     player.spawn() catch return false;
     player.echo("hello") catch return false;

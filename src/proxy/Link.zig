@@ -470,7 +470,8 @@ fn loginDone(self: *const Link) bool {
 
 /// Moves the session out of the unverified limits once its login is through.
 pub fn settleLogin(self: *Link) void {
-    if (!self.pending_login or !self.loginDone()) return;
+    // A refused login also stops the passthrough observer, which isn't a login getting through
+    if (!self.pending_login or self.end_reason != null or !self.loginDone()) return;
     self.pending_login = false;
     const verified = if (self.managed) |managed| managed.identity.?.online else self.observer.?.verified;
     self.env.admission.passed(self.env.io, self.address, verified and self.env.auth == .verify, clock.ms(self.env.io));
@@ -479,9 +480,10 @@ pub fn settleLogin(self: *Link) void {
 /// What the way this session ended says about its address.
 pub fn exit(self: *const Link) Admission.Exit {
     if (!self.pending_login) return .passed;
-    if (self.misbehaved or self.authentication == .rejected) return .failed;
     // Busy keys, a missing backend or a backend that hung up aren't the player's doing
-    return if (self.end_error != null or self.authentication == .unavailable) .neutral else .incomplete;
+    if (self.authentication == .unavailable) return .neutral;
+    if (self.misbehaved or self.authentication == .rejected) return .failed;
+    return if (self.end_error != null) .neutral else .incomplete;
 }
 
 pub fn service(self: *Link) error{Canceled}!void {

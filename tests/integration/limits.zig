@@ -299,6 +299,8 @@ test "a login flood is throttled before any signature is checked" {
     try std.testing.expectEqual(@as(u64, 0), stats.logins_rejected);
     setup.running.stop();
     try std.testing.expectEqual(@as(u32, 0), setup.running.proxy.admission.active.load(.monotonic));
+    // Being told to retry isn't the player's fault, so it never counts against their address
+    try std.testing.expectEqual(@as(u64, 0), setup.running.proxy.admission.counters.failed.load(.monotonic));
 }
 
 test "a compression bomb from a player in game ends that player only" {

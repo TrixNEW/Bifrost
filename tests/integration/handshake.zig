@@ -120,6 +120,10 @@ test "verify mode rejects a bad login before it reaches the backend" {
     try std.testing.expectEqual(@as(u64, 1), running.stats().logins_rejected);
     try std.testing.expectEqual(@as(u64, 0), running.stats().auth_unavailable);
     try std.testing.expectEqual(@as(u32, 1), backend.received.load(.acquire));
+    // The observer stops watching a refused login too, which mustn't count as getting through
+    const counters = &running.proxy.admission.counters;
+    try std.testing.expectEqual(@as(u64, 0), counters.passed.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 1), counters.failed.load(.monotonic));
 }
 
 // Without Minecraft encryption a sniffed Login would otherwise let anyone in as that player

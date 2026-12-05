@@ -1608,4 +1608,4 @@ managed player and checks a per-turn byte cap, and managed backends are dialed a
 Everything moved within run-to-run noise; the one passthrough outlier came back on the second run. The deferred dial
 doesn't lengthen a managed join because the dial used to wait for the login anyway. The bench driver used to log
 every player in as one XUID, which the new one-session-per-account rule turns into evictions, so each bench player
-now has its own. Tests: Windows Debug 393 of 396 (3 skipped).
+now has its own. Tests: Windows Debug and Linux (WSL2) Debug 393 of 396 each (3 skipped).

@@ -57,6 +57,14 @@ pub fn main(init: std.process.Init) !void {
             fatal("Can't load proxy key {s}: {t}", .{ config.proxyKeyFile().?, err }),
     };
     if (config.auth == .off) config_log.warn("Auth is off: logins aren't verified, and NetherNet has no Minecraft encryption, so a captured login can be replayed", .{});
+    for (config.backends()) |*backend| {
+        const local = switch (backend.address) {
+            .ip => |ip| bifrost.Admission.loopback(ip),
+            .hostname => false,
+        };
+        if (backend.identity_key == null and !local)
+            config_log.warn("Backend {s} has no identity_key, so logins go to whoever answers at {f} without checking it is the backend", .{ backend.name(), backend.address });
+    }
 
     // Players confirm this key once, so it has to survive restarts
     const identity = bifrost.loadIdentity(init.io, init.gpa, config.identityFile()) catch |err|

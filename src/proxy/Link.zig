@@ -12,6 +12,7 @@ const Events = @import("../plugin/Events.zig");
 const abi = @import("../plugin/abi.zig");
 const Network = @import("../plugin/Network.zig");
 const Handles = @import("../plugin/Handles.zig");
+const Admission = @import("Admission.zig");
 const Budget = @import("Budget.zig");
 const PacketQueue = @import("PacketQueue.zig");
 const Rate = @import("Rate.zig");
@@ -30,6 +31,8 @@ const transfer_log = Log.scoped(.transfer);
 
 // Messages read from each side per turn, so one busy link can't starve the rest
 const max_messages_per_turn = 64;
+// And bytes from the player, so a few large frames can't hold the worker either
+const max_player_bytes_per_turn = 1024 * 1024;
 // Each dial can take a full connect timeout; past this only health-checked backends are tried
 const max_dial_attempts = 3;
 pub const backlog_bytes = NetherNet.backlog_bytes;
@@ -50,6 +53,8 @@ pub const Env = struct {
     io: std.Io,
     stats: *Stats,
     scheduler: *Scheduler,
+    admission: *Admission,
+    worker: u32 = 0,
     transport: *const NetherNet,
     hostname_dials: *Dial.Group,
     observer_pool: ?*bedwire.BufferPool,
@@ -90,6 +95,12 @@ player: abi.Player = .{},
 announced: bool = false,
 // Logged in, or relayed past the login without a name when auth is off
 joined: bool = false,
+// Counted against the unverified session limits until the login is through
+pending_login: bool = true,
+// The verified XUID this link holds in Admission
+account: ?u64 = null,
+// The player sent something the proxy refused
+misbehaved: bool = false,
 published: abi.PlayerState = .{},
 authentication: abi.AuthenticationState = .pending,
 network_rates: Network.Rates = .{},
@@ -230,7 +241,7 @@ pub fn connect(self: *Link) !void {
         };
         self.tried.add(id);
         self.backend_id = id;
-        self.env.events.backendSelected(self.player, id.index());
+        self.env.events.backendSelected(self.player, id.index(), self.tried.count() > 1);
         routing_log.debug("{f} -> {f}, attempt {d}", .{ self.who(), backend.*, self.tried.count() });
         return;
     }
@@ -251,14 +262,18 @@ pub fn forwardToBackend(self: *Link, message: NetherNet.Message) !void {
     }
     if (self.managed) |managed| {
         // Mid-transfer the old backend can be gone already, and the player waits on the target
-        if (self.backend == null and !self.dial.pending and !managed.moving) return error.BackendClosed;
+        if (self.backend == null and !self.dial.pending and !managed.moving and self.tried.count() != 0) return error.BackendClosed;
         managed.fromPlayer(self.ends(), payload) catch |err| {
             // A send can find the old backend gone before reading it does
             if (self.backend) |*backend| if (!backend.connected() and self.orphan(err)) return;
             if (managed.identity == null and managed.player_phase == .login) self.authentication = if (err == error.OutOfMemory or err == error.ServerBusy) .unavailable else .rejected;
             return err;
         };
-        if (!self.announced) if (managed.identity) |identity| self.announce(identity);
+        if (!self.announced) if (managed.identity) |identity| {
+            self.announce(identity);
+            // Only a verified player gets a backend connection or a place in a backend's count
+            if (self.tried.count() == 0 and self.session.?.open()) try self.connect();
+        };
         return;
     }
     const observer = &self.observer.?;
@@ -415,6 +430,10 @@ fn announce(self: *Link, identity: bedwire.Identity) void {
     self.name_len = @intCast(len);
     self.logJoin();
     log.debug("{f} has xuid {s}, {s}", .{ self.who(), identity.xuid, if (identity.online) "signed in to Xbox" else "offline" });
+    if (self.env.auth == .verify and identity.online) if (std.fmt.parseInt(u64, identity.xuid, 10)) |xuid| {
+        self.account = xuid;
+        self.env.admission.claimAccount(self.env.io, xuid, self.owner());
+    } else |_| {};
     self.published = self.playerState();
     const decision = self.env.events.authenticated(self.player, identity.display_name, identity.xuid, identity.uuid, identity.online, identity.playfab_created_s, self.published);
     if (decision.action == .cancel) {
@@ -439,8 +458,35 @@ fn playerGone(self: *Link) void {
     self.env.scheduler.schedule(self);
 }
 
+pub fn owner(self: *const Link) Admission.Owner {
+    return .{ .worker = self.env.worker, .link = self.id };
+}
+
+fn loginDone(self: *const Link) bool {
+    if (self.managed) |managed| return managed.identity != null;
+    if (self.observer) |observer| return !observer.watching;
+    return true;
+}
+
+/// Moves the session out of the unverified limits once its login is through.
+pub fn settleLogin(self: *Link) void {
+    if (!self.pending_login or !self.loginDone()) return;
+    self.pending_login = false;
+    const verified = if (self.managed) |managed| managed.identity.?.online else self.observer.?.verified;
+    self.env.admission.passed(self.env.io, self.address, verified and self.env.auth == .verify, clock.ms(self.env.io));
+}
+
+/// What the way this session ended says about its address.
+pub fn exit(self: *const Link) Admission.Exit {
+    if (!self.pending_login) return .passed;
+    if (self.misbehaved or self.authentication == .rejected) return .failed;
+    // Busy keys, a missing backend or a backend that hung up aren't the player's doing
+    return if (self.end_error != null or self.authentication == .unavailable) .neutral else .incomplete;
+}
+
 pub fn service(self: *Link) error{Canceled}!void {
     defer self.publishState();
+    defer self.settleLogin();
     if (self.dial.take(self.env.io)) |result| self.adopt(result);
     if (self.session) |*session| if (self.transfer != null and !session.open()) self.endTransfer(.player_left);
     if (self.transfer) |transfer| if (self.session) |*session| switch (try transfer.service(self.transferHost(session))) {
@@ -480,16 +526,24 @@ fn pumpPlayer(self: *Link) void {
     }
     const span = trace.zone(@src(), "player io");
     defer span.end();
+    var taken: usize = 0;
     for (0..max_messages_per_turn) |_| {
+        if (taken >= max_player_bytes_per_turn) break;
         // The backend's own window then slows the player down
         if (self.backend) |*backend| if (backend.backlogged(backlog_bytes)) return;
         const message = (session.next() catch return self.playerGone()) orelse return;
+        taken += message.data.len;
         self.forwardToBackend(message) catch |err| {
             log.debug("Dropping {f}: {t}", .{ self.who(), err });
+            self.misbehaved = switch (err) {
+                error.ServerBusy, error.UnsupportedVersion, error.NoBackendAvailable, error.TooManyHostnameDials, error.BackendClosed, error.ConnectionClosed, error.OutOfMemory => false,
+                else => true,
+            };
             self.ending(switch (err) {
                 error.LoginRejected => "login rejected",
                 error.BackendClosed => "backend connection lost",
                 error.ServerBusy => "too many logins at once, told to retry",
+                error.NoBackendAvailable, error.TooManyHostnameDials => "no backend available",
                 else => switch (self.authentication) {
                     .rejected => "login rejected",
                     .unavailable => "login couldn't be verified",
@@ -646,7 +700,7 @@ pub fn checkDeadlines(self: *Link, now_ms: u64) void {
         return;
     }
     const limit_ms = switch (stage) {
-        .login => deadlines.login_ms,
+        .login => if (self.pending_login) self.env.admission.loginDeadline(deadlines.login_ms) else deadlines.login_ms,
         .resource_packs => deadlines.resource_packs_ms,
         .joining => deadlines.join_ms,
         .playing => return,

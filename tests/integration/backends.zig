@@ -294,7 +294,7 @@ test "hostname dial capacity leaves IP backends available" {
     var config: bifrost.Config = .{ .bind = fixtures.loopback, .max_players = 1 };
     try config.addBackendAddress(null, try .parse("held.test:19133"));
     try config.addBackend(null, live.address());
-    var admission = try bifrost.Admission.init(gpa, config.max_players, 0);
+    var admission = try bifrost.Admission.init(gpa, io, .{ .players = config.max_players });
     defer admission.deinit();
     admission.hostname_dials.store(1, .monotonic);
     defer admission.hostname_dials.store(0, .monotonic);

@@ -45,6 +45,14 @@ pub fn claim(self: *Router, skip: Set, healthy_only: bool) ?Backend.Id {
     return self.claimFrom(self.fallback, skip, healthy_only, .first);
 }
 
+/// Whether `claim` could find somewhere for a player right now, without holding a place.
+pub fn available(self: *const Router) bool {
+    for ([_][]const Backend.Id{ self.join, self.fallback }) |pool| {
+        for (pool) |id| if (self.eligible(id, none, false)) return true;
+    }
+    return false;
+}
+
 pub fn release(self: *Router, id: Backend.Id) void {
     if (self.health) |health| health.release(id);
 }
@@ -187,7 +195,9 @@ test "claims skip unhealthy backends and fail when none are left" {
     for ([_]u16{ 1, 3, 1, 3 }) |port| try std.testing.expectEqual(port, try claimPort(&router));
 
     health.markFailed(.of(0));
+    try std.testing.expect(router.available());
     health.markFailed(.of(2));
+    try std.testing.expect(!router.available());
     try std.testing.expectEqual(@as(?Backend.Id, null), router.claim(none, false));
 }
 

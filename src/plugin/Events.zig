@@ -61,9 +61,10 @@ pub fn disconnected(self: Events, player: *abi.Player) void {
     player.* = .{};
 }
 
-pub fn backendSelected(self: Events, player: abi.Player, backend: usize) void {
+/// `retry` drops packets queued for the backend tried before; the first pick has none.
+pub fn backendSelected(self: Events, player: abi.Player, backend: usize, retry: bool) void {
     const plugins = self.live(player) orelse return;
-    plugins.handles.invalidatePackets(player);
+    if (retry) plugins.handles.invalidatePackets(player);
     plugins.handles.setField(player, .backend, @intCast(backend));
     plugins.emit(&.{ .kind = .backend_selected, .player = player, .backend = @intCast(backend), .worker = self.worker }, null);
 }

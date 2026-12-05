@@ -109,6 +109,12 @@ rejected, unverifiable, throttled and the three stage timeouts, `bifrost_backend
 backend Transfer packets proxied or blocked, and the `turn_seconds`, `backend_dial_seconds` and
 `transfer_seconds` histograms show worker turn time, dial time and transfer time.
 
+`bifrost_protection_level` (0 normal, 1 elevated, 2 severe), `bifrost_pending_logins`,
+`bifrost_admission_refusals_total{reason}`, `bifrost_unverified_sessions_total{outcome}`,
+`bifrost_signaling_rejections_total{reason}`, `bifrost_blocked_addresses` and `bifrost_protection_would_refuse_total`
+show what `[protection]` sees; see [limits.md](limits.md#protection). Watch `would_refuse` in `monitor` mode before
+switching to `enforce`. A level change logs one warning when it rises and one line when it eases.
+
 ## Key files
 
 `[session] proxy_key_file` and `[nethernet] identity_file` are private keys. Bifrost creates them with mode 0600 and

@@ -20,7 +20,7 @@ test "max_players is shared by proxies using one admission" {
     var backend: Backend = undefined;
     try backend.start(io, .{});
     defer backend.deinit();
-    var admission: bifrost.Admission = try .init(gpa, 2, 0);
+    var admission: bifrost.Admission = try .init(gpa, io, .{ .players = 2 });
     defer admission.deinit();
     var proxies: [2]Running = undefined;
     try proxies[0].start(io, try fixtures.config(&.{backend.address()}), .{ .admission = &admission });

@@ -75,6 +75,7 @@ pub const Shared = struct {
     budget: ?*Budget = null,
     logins: ?*Rate = null,
     player_bytes_per_second: u32 = 0,
+    player_packets_per_second: u32 = 0,
     backends: []const Backend = &.{},
     external_transfers: bool = false,
 
@@ -146,6 +147,7 @@ moving: bool = false,
 held_kick: ?[]u8 = null,
 early: PacketQueue,
 inbound: Rate = .unlimited,
+inbound_packets: Rate = .unlimited,
 
 const AddressText = struct {
     address: ?std.Io.net.IpAddress,
@@ -173,6 +175,7 @@ pub fn create(gpa: std.mem.Allocator, shared: *Shared, player_address: std.Io.ne
         .player_address = if (player_address.getPort() == 0) null else player_address,
         .early = .init(early_packets, early_bytes, shared.budget),
         .inbound = .bytes(shared.player_bytes_per_second),
+        .inbound_packets = if (shared.player_packets_per_second == 0) .unlimited else .init(shared.player_packets_per_second, 4 * @as(u64, shared.player_packets_per_second)),
     };
     return self;
 }
@@ -712,6 +715,11 @@ fn relayFromPlayer(self: *Managed, ends: Ends, packets: *bedwire.Packets, frame:
         const sent = try batch.add(packet.id, packet.bytes) orelse continue;
         if (sent.ptr != packet.bytes.ptr) intact = false;
         if (try self.sentToBackend(kind, sent)) |state| next_state = state;
+    }
+    // Tiny packets cost hooks and tracking each, yet barely count as bytes
+    if (!self.inbound_packets.take(clock.ms(ends.io), total)) {
+        ends.stats.bump(.packet_floods, 1);
+        return error.Flooding;
     }
     try batch.finish(frame, total, intact);
     if (next_state) |state| try self.advance(state);

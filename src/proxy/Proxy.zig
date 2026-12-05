@@ -71,7 +71,10 @@ mailbox: [mailbox_capacity]TransferRequest = undefined,
 mailbox_len: usize = 0,
 inbox: [inbox_capacity]*NetherNet.Connection = undefined,
 inbox_len: usize = 0,
+evictions: [mailbox_capacity]u64 = undefined,
+evictions_len: usize = 0,
 console_request: ?Console.Request = null,
+seen_level: Admission.Level = .normal,
 
 pub const Options = struct {
     transport: *const NetherNet,
@@ -94,8 +97,8 @@ pub fn create(gpa: std.mem.Allocator, io: std.Io, config: Config, options: Optio
 
     var observer_pool: ?bedwire.BufferPool = if (config.session_mode == .passthrough) try Observer.initPool(gpa) else null;
     errdefer if (observer_pool) |*pool| pool.deinit();
-    const own_per_ip = if (options.admission == null) config.max_players_per_ip else 0;
-    var own_admission: Admission = try .init(gpa, config.max_players, own_per_ip);
+    // A shared Admission makes this one unused, so it holds nothing
+    var own_admission: Admission = try .init(gpa, io, if (options.admission == null) admissionOptions(config) else .{ .players = 0 });
     errdefer own_admission.deinit();
     var managed: ?Managed.Shared = switch (config.session_mode) {
         .passthrough => null,
@@ -131,15 +134,18 @@ pub fn create(gpa: std.mem.Allocator, io: std.Io, config: Config, options: Optio
         .env = undefined,
     };
     self.admission = options.admission orelse &self.own_admission;
+    if (options.admission == null) self.own_admission.evictor = .{ .context = self, .evict = evictLocal };
     self.hostname_dials = .{ .gpa = gpa, .active = &self.admission.hostname_dials, .limit = self.admission.limit };
     self.budget = options.budget orelse &self.own_budget;
     if (self.managed) |*shared| {
         shared.budget = self.budget;
         shared.logins = &self.logins;
         shared.player_bytes_per_second = config.player_bytes_per_second;
+        shared.player_packets_per_second = config.player_packets_per_second;
         shared.backends = self.config.backends();
     }
     if (options.plugins) |plugins| {
+        if (options.admission == null) plugins.security = self.own_admission.security();
         plugins.attachWorker(options.worker, self.scheduler.wakeNotify());
         if (self.managed) |*shared| shared.hooks = .{ .plugins = plugins, .worker = options.worker };
     }
@@ -149,6 +155,8 @@ pub fn create(gpa: std.mem.Allocator, io: std.Io, config: Config, options: Optio
         .io = io,
         .stats = &self.stats,
         .scheduler = &self.scheduler,
+        .admission = self.admission,
+        .worker = options.worker,
         .transport = options.transport,
         .hostname_dials = &self.hostname_dials,
         .observer_pool = if (self.observer_pool) |*pool| pool else null,
@@ -186,6 +194,22 @@ pub fn create(gpa: std.mem.Allocator, io: std.Io, config: Config, options: Optio
     return self;
 }
 
+pub fn admissionOptions(config: Config) Admission.Options {
+    return .{
+        .players = config.max_players,
+        .per_address = config.max_players_per_ip,
+        .pending = config.max_pending_logins,
+        .pending_per_address = config.max_pending_logins_per_ip,
+        .mode = switch (config.protection) {
+            .off => .off,
+            .monitor => .monitor,
+            .enforce => .enforce,
+        },
+        .block_ms = config.protection_block_ms,
+        .new_addresses_per_second = config.new_addresses_per_second,
+    };
+}
+
 pub fn destroy(self: *Proxy) void {
     self.closeAll();
     self.links.deinit(self.gpa);
@@ -207,6 +231,24 @@ pub fn adopt(self: *Proxy, connection: *NetherNet.Connection) error{ Busy, Cance
         _ = self.players.fetchAdd(1, .monotonic);
     }
     self.scheduler.wake.set(self.io);
+}
+
+/// Any thread. Ends a link whose verified account just logged in again.
+pub fn evict(self: *Proxy, link: u64) void {
+    {
+        self.mailbox_mutex.lockUncancelable(self.io);
+        defer self.mailbox_mutex.unlock(self.io);
+        // A full mailbox leaves the old session to the backend, which also refuses one account twice
+        if (self.stop_requested.load(.acquire) or self.evictions_len == mailbox_capacity) return;
+        self.evictions[self.evictions_len] = link;
+        self.evictions_len += 1;
+    }
+    self.scheduler.wake.set(self.io);
+}
+
+fn evictLocal(context: *anyopaque, owner: Admission.Owner) void {
+    const self: *Proxy = @ptrCast(@alignCast(context));
+    self.evict(owner.link);
 }
 
 // Any thread; the player's own worker runs it
@@ -256,8 +298,9 @@ fn answer(self: *Proxy, request: Console.Request) void {
 fn drainMailbox(self: *Proxy) void {
     var requests: [mailbox_capacity]TransferRequest = undefined;
     var arrivals: [inbox_capacity]*NetherNet.Connection = undefined;
+    var evicted: [mailbox_capacity]u64 = undefined;
     var console_request: ?Console.Request = null;
-    const count, const arrived = counts: {
+    const count, const arrived, const evictions = counts: {
         self.mailbox_mutex.lockUncancelable(self.io);
         defer self.mailbox_mutex.unlock(self.io);
         const count = self.mailbox_len;
@@ -266,9 +309,16 @@ fn drainMailbox(self: *Proxy) void {
         const arrived = self.inbox_len;
         @memcpy(arrivals[0..arrived], self.inbox[0..arrived]);
         self.inbox_len = 0;
+        const evictions = self.evictions_len;
+        @memcpy(evicted[0..evictions], self.evictions[0..evictions]);
+        self.evictions_len = 0;
         console_request = self.console_request;
         self.console_request = null;
-        break :counts .{ count, arrived };
+        break :counts .{ count, arrived, evictions };
+    };
+    for (evicted[0..evictions]) |id| if (self.links.get(id)) |link| {
+        link.ending("logged in from another location", null);
+        _ = link.disconnect("Logged in from another location");
     };
     for (arrivals[0..arrived]) |connection| self.welcome(connection);
     for (requests[0..count]) |request| self.startTransfer(request);
@@ -412,9 +462,19 @@ fn turn(self: *Proxy) void {
     self.scheduler.wake.reset();
     if (self.stop_requested.load(.acquire)) return;
     const busy_since = clock.ns(self.io);
-    defer self.timings.turn.record(Metrics.sinceUs(self.io, busy_since));
+    defer {
+        const busy_us = Metrics.sinceUs(self.io, busy_since);
+        self.timings.turn.record(busy_us);
+        self.stats.bump(.busy_us, busy_us);
+    }
 
     self.drainMailbox();
+    const level = self.admission.level.load(.monotonic);
+    if (level != self.seen_level) {
+        const previous = self.seen_level;
+        self.seen_level = level;
+        if (self.env.events.worker == 0) self.env.events.protectionChanged(@fromBackingInt(@intCast(@backingInt(level))), @fromBackingInt(@intCast(@backingInt(previous))));
+    }
     {
         const span = trace.zone(@src(), "plugin queue");
         defer span.end();
@@ -460,7 +520,9 @@ fn serviceReady(self: *Proxy) error{Canceled}!void {
 }
 
 fn retire(self: *Proxy, link: *Link) void {
-    self.admission.leave(self.io, link.address);
+    link.settleLogin();
+    if (link.account) |xuid| self.admission.releaseAccount(self.io, xuid, link.owner());
+    self.admission.leave(self.io, link.address, link.exit(), clock.ms(self.io));
     link.destroy();
     self.stats.bump(.links_closed, 1);
     _ = self.players.fetchSub(1, .monotonic);
@@ -484,6 +546,10 @@ fn rejection(err: anyerror) []const u8 {
     return switch (err) {
         error.ServerFull => "server is full",
         error.TooManyFromAddress => "too many players from one address",
+        error.TooManyPending => "too many players logging in at once",
+        error.TooManyPendingFromAddress => "too many logins at once from one address",
+        error.AddressBlocked => "address blocked after repeated failed logins",
+        error.Overloaded => "under attack, only a trickle of new addresses gets in",
         error.NoBackendAvailable => "no backend is available",
         error.TooManyHostnameDials => "too many pending backend connections",
         error.OutOfMemory => "out of memory",
@@ -493,8 +559,10 @@ fn rejection(err: anyerror) []const u8 {
 
 /// The connection stays with the caller on error.
 fn accept(self: *Proxy, connection: *NetherNet.Connection, address: std.Io.net.IpAddress) !void {
-    try self.admission.enter(self.io, address);
-    errdefer self.admission.leave(self.io, address);
+    try self.admission.enter(self.io, address, clock.ms(self.io));
+    errdefer self.admission.leave(self.io, address, .neutral, clock.ms(self.io));
+    // Managed sessions dial once the login is verified, so only check there is somewhere to go
+    if (self.managed != null and !self.router.available()) return error.NoBackendAvailable;
     try self.links.ensureUnusedCapacity(self.gpa, 1);
     const link = try Link.create(&self.env, connection, address);
     errdefer link.release();
@@ -503,7 +571,7 @@ fn accept(self: *Proxy, connection: *NetherNet.Connection, address: std.Io.net.I
     link.player = self.env.events.connected(.{ .context = self, .worker = self.env.events.worker, .link = link.id, .transfer = routeTransfer, .network = routeNetwork, .gameplay = routeGameplay, .io = self.io }, address, if (self.env.events.plugins != null) link.playerState() else .{});
     if (link.managed) |managed| managed.plugin_player = link.player;
 
-    try link.connect();
+    if (link.managed == null) try link.connect();
     self.links.putAssumeCapacityNoClobber(link.id, link);
     link.watch();
     self.stats.bump(.sessions_accepted, 1);

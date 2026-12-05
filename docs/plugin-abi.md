@@ -69,7 +69,7 @@ never inside it.
 
 | host function | where it may be called |
 |---|---|
-| `log`, `worker_count`, `backend_count`, `backend_name`, `player_name`, `player_info`, `player_account`, `send_message`, `send_packet`, `post`, `disconnect`, `request_transfer` | any thread |
+| `log`, `worker_count`, `backend_count`, `backend_name`, `player_name`, `player_info`, `player_account`, `security_stats`, `send_message`, `send_packet`, `post`, `disconnect`, `request_transfer` | any thread |
 | `network_stats`, `player_gameplay`, `find_entity`, `list_entities` | a callback on this player's worker, use `post` from other threads |
 | `transfer`, `spawn_task` | inside a callback Bifrost is running |
 | `subscribe`, `subscribe_packet`, `register_command`, `register_command_info`, `set_description` | inside `bifrost_plugin_init` |
@@ -430,6 +430,24 @@ notifications and avoid extra decoding or disabling the existing relay fast path
 invented from unsupported measurements. A plugin logging more than 200 lines a second has the rest dropped until the
 next second, and the drop count is logged with its next line after that.
 
+### Attack protection
+
+API revision 10 adds `security_stats(out, capacity)`, safe from any thread, and the `PROTECTION_CHANGED` event.
+Bifrost enforces admission and attack protection itself ([limits.md](limits.md#protection)); plugins observe it and
+never decide it. Check `BIFROST_HOST_HAS(host, security_stats)` and pass a `bifrost_security_stats` with
+`sizeof(*out)`. Bifrost copies what fits in `capacity` (at least the first 16 bytes, else `INVALID_ARGUMENT`) and
+sets `struct_size` to the bytes written. It returns `UNSUPPORTED` when the host has no admission to read, such as a
+proxy embedded without `Workers`. `level`, `mode` and `cause` use the `BIFROST_PROTECTION_*` constants; the counts are
+the current state and the 64-bit counters run from startup.
+
+`PROTECTION_CHANGED` fires on worker 0 with `protection` and `previous_protection` set and no player. Read them only
+when `struct_size` covers them. In `monitor` mode the level still changes, so a plugin sees what enforce would do.
+
+Revision 10 also changes one ordering in managed mode: the backend is chosen and dialed only after the login is
+verified, so `BACKEND_SELECTED` now follows `PLAYER_AUTHENTICATED` instead of preceding it. A plugin holding the
+login with `HOLD_LOGIN` still overlaps the dial. Passthrough order is unchanged. An account that logs in again ends
+its older session, which sees `PLAYER_DISCONNECTED` as usual.
+
 ## Known limitations
 
 - Plugins load once at startup and unload at shutdown. There is no hot reload, and a crashing or hanging plugin
@@ -453,7 +471,7 @@ next second, and the drop count is logged with its next line after that.
 
 - `BIFROST_ABI_VERSION` changes only for a breaking change. Each side checks the other's `abi_version` and refuses
   a mismatch: Bifrost returns an error for the plugin, a plugin should return `INCOMPATIBLE`.
-- `BIFROST_API_REVISION` identifies the header's additive API revision, currently 9.
+- `BIFROST_API_REVISION` identifies the header's additive API revision, currently 10.
   Hosts from revision 7 expose `revision` at the end of the table. Check `BIFROST_HOST_HAS(host, revision)`
   before reading it. Continue checking each optional function with `BIFROST_HOST_HAS`. Keep the host pointer rather than copying a newer
   header's entire table from an older host. New player/network snapshot layouts are fixed in v1.
@@ -471,6 +489,10 @@ next second, and the drop count is logged with its next line after that.
 - Enums and status codes can gain values; treat unknown ones as "not for me" rather than as errors.
 
 ## Verification
+
+API revision 10 adds `security_stats` and `PROTECTION_CHANGED`, and dials managed backends after verification.
+To migrate, rebuild against the new header; nothing existing changed layout. A plugin that relied on
+`BACKEND_SELECTED` arriving before `PLAYER_AUTHENTICATED` in managed mode must not.
 
 API revision 9 adds `player_account`, which exposes the PlayFab creation date of a verified login.
 

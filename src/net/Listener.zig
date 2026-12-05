@@ -12,6 +12,7 @@ pub const Sink = struct {
 
 pub const Status = nethernet.EndpointStatusProvider;
 pub const ServerStatus = nethernet.EndpointServerStatus;
+pub const Rejection = nethernet.EndpointListenerRejection;
 
 // A Bedrock client sends its offer at once, so a slow request is someone holding a worker
 pub const request_read_timeout_ms = 3_000;
@@ -20,6 +21,8 @@ pub const max_connections_per_ip = 4;
 pub const Options = struct {
     max_negotiations: u32 = 32,
     max_negotiations_per_ip: u32 = 4,
+    max_joins_per_second: u32 = 128,
+    max_joins_per_second_per_ip: u32 = 4,
     // Public addresses a NAT or port forward exposes the ICE ports on
     advertise_addresses: []const []const u8 = &.{},
     status: ?Status = null,
@@ -42,6 +45,8 @@ pub fn start(gpa: std.mem.Allocator, io: std.Io, transport: *NetherNet, address:
         // Idle or slow sockets each hold a worker, so there are far more workers than one address may hold
         .maximum_http_workers = std.math.clamp(4 * options.max_negotiations, 64, 512),
         .maximum_connections_per_address = @max(max_connections_per_ip, options.max_negotiations_per_ip),
+        .maximum_joins_per_second = options.max_joins_per_second,
+        .maximum_joins_per_second_per_address = options.max_joins_per_second_per_ip,
         .request_read_timeout_ms = request_read_timeout_ms,
         .request_timeout_ms = request_read_timeout_ms + NetherNet.ice_timeout_ms,
         .status_provider = options.status,
@@ -58,6 +63,10 @@ pub fn destroy(self: *Listener, gpa: std.mem.Allocator) void {
     if (self.task) |*task| task.cancel(self.io);
     self.endpoint.destroy();
     gpa.destroy(self);
+}
+
+pub fn metrics(self: *Listener) nethernet.EndpointListenerMetrics {
+    return self.endpoint.metrics();
 }
 
 pub fn localAddress(self: *const Listener) std.Io.net.IpAddress {

@@ -1586,3 +1586,26 @@ do it: SCTP no longer queues a pool task for every acknowledgement, only while a
 each idle pool worker waits on its own condition, so handing a datagram to the pool no longer blocks the one ICE
 thread until workers woken earlier have run. Loaded queues are unchanged, since the driver process saturates
 first. Tests: Windows ReleaseSafe 174 of 175 (1 skipped).
+
+## Protection, 2.0.0-rc.19
+
+Windows, ReleaseFast, `-- handshake managed --quick`, 91e9b00 against this tree, one run each plus a second
+`managed` run of this tree. Admission now takes one mutex per accepted connection, Link counts packets per
+managed player and checks a per-turn byte cap, and managed backends are dialed after the login is verified.
+
+| row | 91e9b00 | rc.19 |
+|---|---|---|
+| join per player, passthrough | 27.1 ms | 25.2 ms |
+| join per player, managed relayed | 37.0 ms | 41.0 ms |
+| join per player, managed with transfers | 48.4 ms | 40.5 ms |
+| handshake observer p50 | 31550 us | 32391 us |
+| 1 KiB 1x1 passthrough, round trips/s | 2382 | 1244, then 2374 |
+| 1 KiB 8x32 passthrough | 16736 | 8652, then 15600 |
+| 1 KiB 1x1 managed relayed | 2094 | 2610 |
+| 1 KiB 8x32 managed relayed | 7464 | 9428 |
+| 8 KiB 8x32 managed relayed | 1392 | 1760 |
+
+Everything moved within run-to-run noise; the one passthrough outlier came back on the second run. The deferred dial
+doesn't lengthen a managed join because the dial used to wait for the login anyway. The bench driver used to log
+every player in as one XUID, which the new one-session-per-account rule turns into evictions, so each bench player
+now has its own. Tests: Windows Debug 393 of 396 (3 skipped).

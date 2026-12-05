@@ -47,6 +47,9 @@ backlog_pauses: u64 = 0,
 hold_pauses: u64 = 0,
 slow_players: u64 = 0,
 unreliable_dropped: u64 = 0,
+packet_floods: u64 = 0,
+// Time each worker spent in its turns, for the protection level's saturation signal
+busy_us: u64 = 0,
 // Gauges the worker refreshes once a second
 links_active: u64 = 0,
 player_buffered_bytes: u64 = 0,

@@ -34,6 +34,9 @@ backend_ice = "shared"
 # Handshakes in flight at once, and per address so one IP can't take them all
 max_negotiations = 32
 max_negotiations_per_ip = 4
+# Join requests a second, over the whole proxy and per address, before any WebRTC state exists
+max_joins_per_second = 128
+max_joins_per_second_per_ip = 4
 
 [limits]
 connect_timeout_ms = 5000
@@ -50,9 +53,24 @@ slow_player_timeout_ms = 5000
 logins_per_second = 100
 # Decompressed bytes a player may send, with a burst of 4x (at least 4 MiB)
 player_bytes_per_second = 8388608
+# Packets a managed player may send, with a burst of 4x; 0 turns it off
+player_packets_per_second = 4096
+# Sessions still logging in, over the whole proxy and per address
+max_pending_logins = 512
+max_pending_logins_per_ip = 32
 # Plugin callbacks slower than this get a warning, at most every 10 s per plugin
 slow_plugin_callback_ms = 5
 plugin_task_threads = 4
+
+[protection]
+# "monitor" logs and counts what "enforce" would refuse; "off" also stops tracking addresses
+mode = "monitor"
+# How long an address stays blocked after repeated failed or abandoned logins
+block_ms = 60000
+# Quiet time before the protection level steps back down
+recovery_ms = 30000
+# New addresses let in a second while the level is severe
+new_addresses_per_second = 8
 
 [health]
 interval_ms = 5000

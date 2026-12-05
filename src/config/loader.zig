@@ -112,6 +112,8 @@ fn readRoot(config: *Config, root: *const toml.Table, diag: *Diagnostic) Error!v
             try readLimits(config, try table(diag, key, value), diag);
         } else if (eql(name, "health")) {
             try readHealth(config, try table(diag, key, value), diag);
+        } else if (eql(name, "protection")) {
+            try readProtection(config, try table(diag, key, value), diag);
         } else if (eql(name, "auth")) {
             try readAuth(config, try table(diag, key, value), diag);
         } else if (eql(name, "transfer")) {
@@ -282,10 +284,35 @@ fn readLimits(config: *Config, section: *const toml.Table, diag: *Diagnostic) Er
             config.logins_per_second = try integer(u32, diag, key, value, 1, 100_000);
         } else if (eql(key.name.?, "player_bytes_per_second")) {
             config.player_bytes_per_second = try integer(u32, diag, key, value, 64 * 1024, 1024 * 1024 * 1024);
+        } else if (eql(key.name.?, "player_packets_per_second")) {
+            config.player_packets_per_second = try integer(u32, diag, key, value, 0, 1_000_000);
+        } else if (eql(key.name.?, "max_pending_logins")) {
+            config.max_pending_logins = try integer(u32, diag, key, value, 1, 100_000);
+        } else if (eql(key.name.?, "max_pending_logins_per_ip")) {
+            config.max_pending_logins_per_ip = try integer(u32, diag, key, value, 0, 100_000);
         } else if (eql(key.name.?, "slow_plugin_callback_ms")) {
             config.slow_plugin_callback_ms = try integer(u32, diag, key, value, 1, 60_000);
         } else if (eql(key.name.?, "plugin_task_threads")) {
             config.plugin_task_threads = try integer(u8, diag, key, value, 1, 64);
+        } else return fail(diag, key, "unknown key", .{});
+    }
+}
+
+fn readProtection(config: *Config, section: *const toml.Table, diag: *Diagnostic) Error!void {
+    var it = section.iterator();
+    while (it.next()) |entry| {
+        const key: Key = .{ .section = "protection", .name = entry.key_ptr.* };
+        const value = entry.value_ptr.*;
+        if (eql(key.name.?, "mode")) {
+            const mode = try string(diag, key, value);
+            config.protection = std.meta.stringToEnum(Config.Protection, mode) orelse
+                return fail(diag, key, "expected \"off\", \"monitor\" or \"enforce\", got \"{s}\"", .{mode});
+        } else if (eql(key.name.?, "block_ms")) {
+            config.protection_block_ms = try integer(u32, diag, key, value, 1_000, 86_400_000);
+        } else if (eql(key.name.?, "recovery_ms")) {
+            config.protection_recovery_ms = try integer(u32, diag, key, value, 1_000, 3_600_000);
+        } else if (eql(key.name.?, "new_addresses_per_second")) {
+            config.new_addresses_per_second = try integer(u32, diag, key, value, 1, 100_000);
         } else return fail(diag, key, "unknown key", .{});
     }
 }
@@ -331,6 +358,10 @@ fn readNetherNet(config: *Config, section: *const toml.Table, diag: *Diagnostic)
             config.max_negotiations = try integer(u32, diag, key, value, 1, 1024);
         } else if (eql(key.name.?, "max_negotiations_per_ip")) {
             config.max_negotiations_per_ip = try integer(u32, diag, key, value, 1, 1024);
+        } else if (eql(key.name.?, "max_joins_per_second")) {
+            config.max_joins_per_second = try integer(u32, diag, key, value, 1, 100_000);
+        } else if (eql(key.name.?, "max_joins_per_second_per_ip")) {
+            config.max_joins_per_second_per_ip = try integer(u32, diag, key, value, 1, 1024);
         } else return fail(diag, key, "unknown key", .{});
     }
 }
@@ -520,6 +551,15 @@ test "full config reads every key" {
         \\slow_player_timeout_ms = 3000
         \\logins_per_second = 25
         \\player_bytes_per_second = 1048576
+        \\player_packets_per_second = 0
+        \\max_pending_logins = 6
+        \\max_pending_logins_per_ip = 3
+        \\
+        \\[protection]
+        \\mode = "enforce"
+        \\block_ms = 5000
+        \\recovery_ms = 7000
+        \\new_addresses_per_second = 9
         \\
         \\[nethernet]
         \\identity_file = "id.der"
@@ -533,6 +573,8 @@ test "full config reads every key" {
         \\backend_ice = "private"
         \\max_negotiations = 16
         \\max_negotiations_per_ip = 2
+        \\max_joins_per_second = 40
+        \\max_joins_per_second_per_ip = 3
         \\
         \\[[backend]]
         \\name = "lobby"
@@ -570,6 +612,15 @@ test "full config reads every key" {
     try std.testing.expectEqual(@as(u32, 3_000), config.slow_player_timeout_ms);
     try std.testing.expectEqual(@as(u32, 25), config.logins_per_second);
     try std.testing.expectEqual(@as(u32, 1024 * 1024), config.player_bytes_per_second);
+    try std.testing.expectEqual(@as(u32, 0), config.player_packets_per_second);
+    try std.testing.expectEqual(@as(u32, 6), config.max_pending_logins);
+    try std.testing.expectEqual(@as(u32, 3), config.max_pending_logins_per_ip);
+    try std.testing.expectEqual(Config.Protection.enforce, config.protection);
+    try std.testing.expectEqual(@as(u32, 5000), config.protection_block_ms);
+    try std.testing.expectEqual(@as(u32, 7000), config.protection_recovery_ms);
+    try std.testing.expectEqual(@as(u32, 9), config.new_addresses_per_second);
+    try std.testing.expectEqual(@as(u32, 40), config.max_joins_per_second);
+    try std.testing.expectEqual(@as(u32, 3), config.max_joins_per_second_per_ip);
     try std.testing.expectEqual(@as(u16, 2000), config.backends()[0].address.getPort());
     try std.testing.expectEqualStrings("lobby", config.backends()[0].name());
     try std.testing.expectEqual(@as(u16, 3000), config.backends()[1].address.getPort());
@@ -687,6 +738,9 @@ test "invalid values name the offending key" {
     try expectInvalid("[nethernet]\nudp_mux = 1\n" ++ backend, "nethernet.udp_mux: expected true or false");
     try expectInvalid("[nethernet]\nbackend_ice = \"unknown\"\n" ++ backend, "nethernet.backend_ice: expected shared or private");
     try expectInvalid("[nethernet]\nmax_negotiations = 0\n" ++ backend, "nethernet.max_negotiations: must be between 1 and 1024");
+    try expectInvalid("[protection]\nmode = \"on\"\n" ++ backend, "protection.mode: expected \"off\", \"monitor\" or \"enforce\", got \"on\"");
+    try expectInvalid("[protection]\nblock_ms = 10\n" ++ backend, "protection.block_ms: must be between 1000 and 86400000");
+    try expectInvalid("[limits]\nmax_pending_logins = 0\n" ++ backend, "limits.max_pending_logins: must be between 1 and 100000");
     try expectInvalid("[server]\nmax_players = 2\nmax_players_per_ip = 3\n" ++ backend, "server.max_players_per_ip: can't be more than max_players");
     try expectInvalid("[server]\nmax_players = 0\n" ++ backend, "server.max_players: must be between 1 and 100000");
     try expectInvalid("[server]\nmotd = \"\"\n" ++ backend, "server.motd: must be 1 to 256 bytes of UTF-8");

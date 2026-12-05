@@ -78,7 +78,9 @@ pub fn join(gpa: std.mem.Allocator, io: std.Io, player: *harness.Player, address
         defer packets.deinit();
         try session.negotiateFromSettings(packets.next() orelse return error.NoPacket);
     }
-    const request = try sample.request(gpa, bedrock.key, bedrock.key, "Bench", "2535400000000001", std.Io.Clock.real.now(io).toSeconds());
+    // One account per player, or each join would end the last one's session
+    var xuid: [20]u8 = undefined;
+    const request = try sample.request(gpa, bedrock.key, bedrock.key, "Bench", try std.fmt.bufPrint(&xuid, "{d}", .{2535400000000000 + @as(u64, seed)}), std.Io.Clock.real.now(io).toSeconds());
     defer gpa.free(request);
     try bedrock.send(connection, try bedwire.auth.login.encodeLoginPacket(Current.protocol_number, bedrock.scratch, request, limits));
     try expectKind(session, try next(connection), .play_status);

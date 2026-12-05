@@ -38,6 +38,13 @@ join_timeout_ms: u32 = 120_000,
 slow_player_timeout_ms: u32 = 5_000,
 logins_per_second: u32 = 100,
 player_bytes_per_second: u32 = 8 * 1024 * 1024,
+player_packets_per_second: u32 = 4096,
+max_pending_logins: u32 = 512,
+max_pending_logins_per_ip: u32 = 32,
+protection: Protection = .monitor,
+protection_block_ms: u32 = 60_000,
+protection_recovery_ms: u32 = 30_000,
+new_addresses_per_second: u32 = 8,
 slow_plugin_callback_ms: u32 = 5,
 plugin_task_threads: u8 = 4,
 health_interval_ms: u32 = 5_000,
@@ -88,6 +95,8 @@ udp_mux: bool = false,
 private_backend_ice: bool = false,
 max_negotiations: u32 = 32,
 max_negotiations_per_ip: u32 = 4,
+max_joins_per_second: u32 = 128,
+max_joins_per_second_per_ip: u32 = 4,
 log_level: log.Level = .info,
 log_color: log.Color = .auto,
 log_timestamps: bool = true,
@@ -99,6 +108,12 @@ log_file_max_mb: u32 = 16,
 pub const Auth = enum {
     off,
     verify,
+};
+
+pub const Protection = enum {
+    off,
+    monitor,
+    enforce,
 };
 
 pub const SessionMode = enum {
@@ -335,6 +350,8 @@ pub fn validate(self: *const Config) error{ NoBackends, InvalidLimit, MissingKey
     if (self.pending_packets == 0 or self.pending_bytes == 0 or self.total_pending_bytes < self.pending_bytes) return error.InvalidLimit;
     if (self.login_timeout_ms == 0 or self.resource_pack_timeout_ms == 0 or self.join_timeout_ms == 0 or self.slow_player_timeout_ms == 0) return error.InvalidLimit;
     if (self.logins_per_second == 0 or self.player_bytes_per_second == 0 or self.max_transfers == 0) return error.InvalidLimit;
+    if (self.max_pending_logins == 0 or self.max_joins_per_second == 0 or self.max_joins_per_second_per_ip == 0) return error.InvalidLimit;
+    if (self.protection_block_ms == 0 or self.protection_recovery_ms == 0 or self.new_addresses_per_second == 0) return error.InvalidLimit;
     if (self.health_timeout_ms == 0 or self.health_timeout_ms >= self.health_interval_ms) return error.InvalidLimit;
     if (self.transfer_phase_timeout_ms == 0 or self.transfer_timeout_ms < self.transfer_phase_timeout_ms) return error.InvalidLimit;
 }

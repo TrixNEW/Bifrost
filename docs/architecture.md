@@ -10,7 +10,7 @@ How the source is laid out, which thread owns what and the path a packet takes. 
 | `src/main.zig` | process start: config, logging, keys, plugins, the runtime and signals |
 | `src/config/` | `Config`, plain data with defaults, and the TOML `loader` |
 | `src/net/` | the NetherNet transport: `NetherNet` (dialing, tokens, native settings), `Listener` (signaling in), `Peer` (one end of a connection, with its backlog mark and drain-before-close) |
-| `src/proxy/` | `Workers` (the worker set, listener dispatch, console, minute report), `Proxy` (one worker), `Link` (one player), `Scheduler`, admission, budgets, stats and the metrics endpoint |
+| `src/proxy/` | `Workers` (the worker set, listener dispatch, console, minute report, protection sampling), `Proxy` (one worker), `Link` (one player), `Scheduler`, `Admission` (slots, pending logins, accounts) with its `Guard` (per-address abuse scores) and `Protection` (the attack level), budgets, stats and the metrics endpoint |
 | `src/backend/` | `Router` (which backend a player goes to), `Health` (probes, player counts, draining), `Dial` |
 | `src/protocol/` | `Observer` (watches a passthrough login), `Keys` (Microsoft's signing keys, reloaded and refreshed) |
 | `src/session/` | managed sessions: `Managed` holds both Bedrock sessions of one player and the packet pipeline between them, `Upstream` logs in to a backend, `ClientState` and `Gameplay` track what the client was shown, `self_id` translates the player's own ids |

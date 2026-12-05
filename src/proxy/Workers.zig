@@ -7,12 +7,14 @@ const Listener = @import("../net/Listener.zig");
 const Observer = @import("../protocol/Observer.zig");
 const proxy_key = @import("../session/proxy_key.zig");
 const Admission = @import("Admission.zig");
+const Protection = @import("Protection.zig");
 const Budget = @import("Budget.zig");
 const Proxy = @import("Proxy.zig");
 const Stats = @import("Stats.zig");
 const Metrics = @import("Metrics.zig");
 const Plugins = @import("../plugin/Plugins.zig");
 const Console = @import("Console.zig");
+const clock = @import("../clock.zig");
 
 const Workers = @This();
 const Log = @import("../log.zig");
@@ -20,6 +22,7 @@ const log = Log.scoped(.stats);
 const console_log = Log.scoped(.console);
 
 const report_interval_s = 60;
+const protect_interval_ms = 1_000;
 
 gpa: std.mem.Allocator,
 io: std.Io,
@@ -64,7 +67,7 @@ pub fn create(gpa: std.mem.Allocator, io: std.Io, config: Config, options: Optio
         .gpa = gpa,
         .io = io,
         .config = config,
-        .admission = try .init(gpa, config.max_players, config.max_players_per_ip),
+        .admission = try .init(gpa, io, Proxy.admissionOptions(config)),
         .budget = .init(std.math.cast(usize, config.total_pending_bytes) orelse std.math.maxInt(usize)),
         .health = undefined,
         .transport = undefined,
@@ -74,6 +77,8 @@ pub fn create(gpa: std.mem.Allocator, io: std.Io, config: Config, options: Optio
         .console = options.console,
     };
     errdefer self.admission.deinit();
+    self.admission.evictor = .{ .context = self, .evict = evict };
+    if (options.plugins) |plugins| plugins.security = self.admission.security();
     var ice_servers: [Config.max_ice_servers][]const u8 = undefined;
     for (ice_servers[0..config.ice_server_count], 0..) |*url, i| url.* = config.iceServer(i);
     try self.transport.init(gpa, io, .{
@@ -118,6 +123,8 @@ pub fn create(gpa: std.mem.Allocator, io: std.Io, config: Config, options: Optio
     self.listener = try Listener.start(gpa, io, &self.transport, config.bind, .{ .context = self, .accept = dispatch }, .{
         .max_negotiations = config.max_negotiations,
         .max_negotiations_per_ip = config.max_negotiations_per_ip,
+        .max_joins_per_second = config.max_joins_per_second,
+        .max_joins_per_second_per_ip = config.max_joins_per_second_per_ip,
         .advertise_addresses = advertised[0..config.advertise_count],
         .status = .{ .context = self, .get = serverStatus },
         // It only reaches the console, so only a console at trace wants it
@@ -150,6 +157,11 @@ fn dispatch(context: *anyopaque, connection: *NetherNet.Connection) void {
     }
     connection.destroy();
     _ = self.dropped.fetchAdd(1, .monotonic);
+}
+
+fn evict(context: *anyopaque, owner: Admission.Owner) void {
+    const self: *Workers = @ptrCast(@alignCast(context));
+    self.proxies[owner.worker].evict(owner.link);
 }
 
 // Ties go round robin, so equally loaded workers still take turns
@@ -202,6 +214,8 @@ pub fn run(self: *Workers) !void {
     defer health_task.cancel(self.io);
     var report_task = try self.io.concurrent(report, .{self});
     defer report_task.cancel(self.io);
+    var protect_task: ?std.Io.Future(void) = if (self.admission.mode != .off) try self.io.concurrent(protect, .{self}) else null;
+    defer if (protect_task) |*task| task.cancel(self.io);
     var keys_task: ?std.Io.Future(void) = switch (self.auth) {
         .verify => |keys| if (keys.path != null or keys.refresh_s != 0) try self.io.concurrent(Observer.Keys.watch, .{keys}) else null,
         .off => null,
@@ -246,6 +260,8 @@ pub fn writeMetrics(self: *const Workers, w: *std.Io.Writer) std.Io.Writer.Error
     try Metrics.value(w, "backlog_pauses_total", "counter", "Times a backend was paused for a slow player.", totals_now.backlog_pauses);
     try Metrics.value(w, "slow_players_total", "counter", "Players closed for not keeping up.", totals_now.slow_players);
     try Metrics.value(w, "player_floods_total", "counter", "Players closed for sending too much.", totals_now.player_floods);
+    try Metrics.value(w, "packet_floods_total", "counter", "Players closed for sending too many packets.", totals_now.packet_floods);
+    try self.writeProtection(w);
     try Metrics.header(w, "login_failures_total", "counter", "Players who didn't get through login, by cause.");
     inline for (.{ "rejected", "unverifiable", "throttled", "login_timeout", "pack_timeout", "join_timeout" }, .{
         totals_now.logins_rejected, totals_now.auth_unavailable,       totals_now.logins_throttled,
@@ -290,6 +306,26 @@ pub fn writeMetrics(self: *const Workers, w: *std.Io.Writer) std.Io.Writer.Error
     for (plugins.loaded.items, 0..) |loaded, i| try pluginLine(w, "plugin_max_seconds", loaded.label(), @as(f64, @floatFromInt(plugins.totals(i).max_ns)) / std.time.ns_per_s);
 }
 
+fn writeProtection(self: *const Workers, w: *std.Io.Writer) std.Io.Writer.Error!void {
+    const admission = &self.admission;
+    const counters = &admission.counters;
+    try Metrics.value(w, "protection_level", "gauge", "0 normal, 1 elevated, 2 severe.", @backingInt(admission.level.load(.monotonic)));
+    try Metrics.value(w, "pending_logins", "gauge", "Sessions not yet through login.", admission.pending.load(.monotonic));
+    try Metrics.value(w, "pending_logins_limit", "gauge", "Sessions that may be logging in at once.", admission.pending_limit);
+    try Metrics.value(w, "blocked_addresses", "gauge", "Addresses refused for repeated failed logins.", admission.census.blocked.load(.monotonic));
+    try Metrics.value(w, "tracked_addresses", "gauge", "Addresses with an abuse score.", admission.census.tracked.load(.monotonic));
+    try Metrics.header(w, "admission_refusals_total", "counter", "Connections refused before a session was set up, by reason.");
+    for (std.enums.values(Admission.Reason)) |reason| try w.print("bifrost_admission_refusals_total{{reason=\"{t}\"}} {d}\n", .{ reason, counters.refused.getPtrConst(reason).load(.monotonic) });
+    try Metrics.value(w, "protection_would_refuse_total", "counter", "Connections monitor mode let through that enforce mode would refuse.", counters.would_refuse.load(.monotonic));
+    try Metrics.header(w, "unverified_sessions_total", "counter", "Sessions that ended before login, by how.");
+    try w.print("bifrost_unverified_sessions_total{{outcome=\"incomplete\"}} {d}\nbifrost_unverified_sessions_total{{outcome=\"failed\"}} {d}\n", .{ counters.incomplete.load(.monotonic), counters.failed.load(.monotonic) });
+    try Metrics.value(w, "displaced_sessions_total", "counter", "Sessions ended because their account logged in again.", counters.displaced.load(.monotonic));
+    const listener = self.listener orelse return;
+    const signaling = listener.metrics();
+    try Metrics.header(w, "signaling_rejections_total", "counter", "NetherNet join requests turned away, by reason.");
+    for (std.enums.values(Listener.Rejection), signaling.rejections.values) |reason, amount| try w.print("bifrost_signaling_rejections_total{{reason=\"{t}\"}} {d}\n", .{ reason, amount });
+}
+
 fn pluginLine(w: *std.Io.Writer, name: []const u8, plugin: []const u8, amount: anytype) !void {
     try w.print("bifrost_{s}{{plugin=\"", .{name});
     try Metrics.label(w, plugin);
@@ -331,6 +367,80 @@ fn report(self: *Workers) void {
             self.budget.used.load(.monotonic),
         };
         if (level == .info) log.info(problems, counts) else log.debug(problems, counts);
+    }
+}
+
+const Signals = struct {
+    at_us: u64,
+    attempts: u64,
+    passed: u64,
+    failures: u64,
+    rejections: u64,
+    busy_us: [Config.max_workers]u64 = @splat(0),
+};
+
+fn signals(self: *Workers) Signals {
+    const counters = &self.admission.counters;
+    var refused: u64 = 0;
+    for (std.enums.values(Admission.Reason)) |reason| refused += counters.refused.getPtrConst(reason).load(.monotonic);
+    var rejections: u64 = 0;
+    if (self.listener) |listener| {
+        const signaling = listener.metrics();
+        // Players closing the game mid-join are common and harmless
+        for (std.enums.values(Listener.Rejection), signaling.rejections.values) |reason, amount| {
+            if (reason != .closed) rejections += amount;
+        }
+    }
+    var result: Signals = .{
+        .at_us = clock.ns(self.io) / std.time.ns_per_us,
+        .attempts = counters.admitted.load(.monotonic) + refused,
+        .passed = counters.passed.load(.monotonic),
+        .failures = counters.incomplete.load(.monotonic) + counters.failed.load(.monotonic),
+        .rejections = rejections,
+    };
+    for (self.proxies, 0..) |proxy, i| result.busy_us[i] = @atomicLoad(u64, &proxy.stats.busy_us, .monotonic);
+    return result;
+}
+
+fn permille(part: u64, whole: u64) u32 {
+    return @intCast(@min(1000, part * 1000 / @max(whole, 1)));
+}
+
+fn protect(self: *Workers) void {
+    var protection: Protection = .{ .recovery_ms = self.config.protection_recovery_ms };
+    var last = self.signals();
+    while (true) {
+        self.io.sleep(.fromMilliseconds(protect_interval_ms), .awake) catch return;
+        const now = self.signals();
+        const elapsed_us = @max(1, now.at_us -| last.at_us);
+        const per_second = struct {
+            fn of(delta: u64, us: u64) u64 {
+                return delta * std.time.us_per_s / us;
+            }
+        }.of;
+        var busy: u32 = 0;
+        for (0..self.proxies.len) |i| busy = @max(busy, permille(now.busy_us[i] -| last.busy_us[i], elapsed_us));
+        const sample: Protection.Sample = .{
+            .attempts = per_second(now.attempts -| last.attempts, elapsed_us),
+            .passed = per_second(now.passed -| last.passed, elapsed_us),
+            .failures = per_second(now.failures -| last.failures, elapsed_us),
+            .signaling_rejections = per_second(now.rejections -| last.rejections, elapsed_us),
+            .pending = permille(self.admission.pending.load(.monotonic), self.admission.pending_limit),
+            .busy = busy,
+            .queued = permille(self.budget.used.load(.monotonic), self.budget.limit),
+        };
+        last = now;
+        const now_ms = now.at_us / std.time.us_per_ms;
+        self.admission.refresh(self.io, now_ms);
+        const change = protection.update(sample, now_ms) orelse continue;
+        self.admission.cause.store(change.cause, .monotonic);
+        self.admission.level.store(change.level, .monotonic);
+        const monitor = if (self.admission.mode == .monitor) ", monitoring only" else "";
+        if (@backingInt(change.level) > @backingInt(change.previous)) {
+            log.warn("Protection {t} ({t}{s}): {d}/{d} logging in, {d} joins, {d} failed and {d} passed logins a second, busiest worker {d}%", .{
+                change.level, change.cause, monitor, self.admission.pending.load(.monotonic), self.admission.pending_limit, sample.attempts, sample.failures, sample.passed, sample.busy / 10,
+            });
+        } else log.info("Protection eased to {t}{s}", .{ change.level, monitor });
     }
 }
 

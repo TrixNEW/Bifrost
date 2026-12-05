@@ -59,6 +59,8 @@ test {
     _ = @import("proxy/PacketQueue.zig");
     _ = Budget;
     _ = @import("proxy/Rate.zig");
+    _ = @import("proxy/Guard.zig");
+    _ = @import("proxy/Protection.zig");
     _ = @import("transfer/Queue.zig");
     _ = @import("session/proxy_key.zig");
     _ = @import("transfer/State.zig");

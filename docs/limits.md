@@ -20,6 +20,53 @@ A player that runs out of time gets a "Timed out" disconnect (managed mode) and 
 queues are freed. Passthrough stops reading the Bedrock session after the Login, so from then on only the
 transport notices a dead peer.
 
+## Admission
+
+Every session takes a slot in one admission shared by all workers before Bifrost reads anything from it, and
+keeps a pending slot until its login is through.
+
+| what | scope | limit | default |
+|---|---|---|---|
+| players | whole proxy | `[server] max_players` | 4096 |
+| players from one IP | whole proxy | `[server] max_players_per_ip` | off |
+| sessions still logging in | whole proxy | `max_pending_logins`, at most `max_players` | 512 |
+| the same, from one IP | whole proxy | `max_pending_logins_per_ip`, tightened under protection | 32 |
+| verified accounts | whole proxy | one session each | |
+
+A login is through once it is verified (managed) or the observer stopped watching it (passthrough). Managed mode
+claims a backend and dials it only after that, so a client that never proves an Xbox identity costs no backend
+connection. Passthrough has to dial at once, since the backend answers the client's first packet.
+
+An account that logs in again ends its older session with "Logged in from another location". Transfers stay on
+their link, so they never take a new slot or count as a new connection.
+
+## Protection
+
+`[protection]` scores addresses and tracks how hard the proxy is pressed. Every connection adds a point to its
+address, an abandoned login 3 and a failed one 7, and a point decays each second. An address that reaches 32
+points is blocked for `block_ms`. An address someone verified a login from in the last 30 minutes is trusted:
+its score halves with each verified login and always uses the normal bar, so one bad client behind a shared NAT
+or CGNAT doesn't lock out the rest. The table holds 4096 addresses and gives up the stalest unblocked, untrusted
+one when full, so a flood of spoofed or rotating addresses can't grow it. Loopback is never scored.
+A blocked address is refused once its connection is up, before anything is read from it, so it still costs a
+NetherNet handshake; the signaling limits below bound that.
+
+Once a second Bifrost samples the pending logins, the busiest worker's busy time, queued bytes, login failures
+against passed logins and signaling rejections, and picks a level:
+
+| level | when (any one) | effect in `enforce` |
+|---|---|---|
+| normal | | |
+| elevated | 60% of pending slots in use, a worker 70% busy, 70% of `total_pending_bytes` queued, 10+ failed logins a second outnumbering passed ones 2:1, 50+ signaling rejections a second | blocking at 16 points, half the per-IP pending share, logins time out after 20 s |
+| severe | 90% pending, 90% busy, 90% queued, 50+ failed logins a second outnumbering passed ones 9:1, 200+ signaling rejections a second | blocking at 8 points, a quarter of the per-IP pending share (half for trusted addresses), logins time out after 10 s, and while half the pending slots are taken, untrusted addresses get in only at `new_addresses_per_second` |
+
+The connection rate alone never raises the level, so a wave of real players reconnecting after a restart stays
+normal as long as their logins go through. The level rises after two samples in a row and steps down one level
+per `recovery_ms` of quiet. Established players are never touched, and a trusted address keeps its share.
+
+`monitor`, the default, does everything except refuse: it logs level changes and counts what enforce would have
+refused in `bifrost_protection_would_refuse_total`. The hard caps in the table above apply in every mode.
+
 ## Signaling
 
 | what | scope | limit | default |
@@ -28,6 +75,8 @@ transport notices a dead peer.
 | the same, from one IP | whole proxy | `[nethernet] max_negotiations_per_ip` | 4 |
 | one HTTP signaling request | per request | fixed | 13 s, 3 s to send it, 64 KiB offer |
 | open HTTP signaling connections from one IP | whole proxy | 4, or `max_negotiations_per_ip` if higher | 4 |
+| join requests a second | whole proxy | `[nethernet] max_joins_per_second` | 128 |
+| the same, from one IP | whole proxy | `[nethernet] max_joins_per_second_per_ip` | 4 |
 | HTTP signaling workers | whole proxy | 4 × `max_negotiations`, clamped to 64–512, with at least `max_negotiations` workers | 128 |
 | finished handshakes waiting for a worker | per worker | fixed | 64 |
 
@@ -41,7 +90,7 @@ all of them together. Raising `max_negotiations_per_ip` raises the per-IP connec
 is not supported.
 
 `[server] max_players_per_ip` counts the address ICE settled on, so players behind one NAT or relayed through
-one TURN server share it, and IPv6 players share their /64. A player whose address ICE can't report only counts against `max_players`.
+one TURN server share it, and IPv6 players share their /64. A player whose address ICE can't report only counts against the global limits and is never scored.
 
 ## Memory
 
@@ -74,12 +123,15 @@ limits above.
 |---|---|---|---|
 | login signature checks (`[auth] mode = "verify"`) | per worker | `logins_per_second`, burst 2x | 100/s |
 | decompressed bytes from a player | per player | `player_bytes_per_second`, burst 4x or at least 4 MiB | 8 MiB/s |
+| packets from a managed player | per player | `player_packets_per_second`, burst 4x | 4096/s |
+| bytes read from one player per turn | per worker | fixed, then the link waits for the next turn | 1 MiB |
 | concurrent transfers | per worker | `[transfer] max_concurrent` | 64 |
 | messages handled per link per turn | per worker | fixed | 64 each way |
 | ICE, DTLS and SCTP | whole proxy | `[nethernet] threads` | one per core, up to 4 |
 
-A throttled login is told the server is busy (managed mode) before any signature is checked. A player over their
-byte rate is disconnected as a flood; in passthrough this only applies until the Login is through, and
+A throttled login is told the server is busy (managed mode) before any signature is checked. Before login a
+batch holds a single packet and the handshake frame is capped, so a compressed bomb is refused before it inflates.
+A player over their packet or byte rate is disconnected as a flood; in passthrough this only applies until the Login is through, and
 unreliable messages are dropped until then, since the meter and the Login check only see the reliable channel. Batches
 relayed without decompressing count by their size on the wire, since the opaque relay never inflates them, and
 nothing the backend sends is metered. Plugin transfer and action calls past `max_concurrent`, or to a draining or full

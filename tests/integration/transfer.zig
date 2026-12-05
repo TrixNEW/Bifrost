@@ -22,6 +22,11 @@ test "a player moves from one backend to another" {
     try rig.expectOn(&rig.b);
     try fixtures.waitFor(io, &rig.a.disconnects, 1);
     try std.testing.expectEqual(@as(u64, 1), rig.stats().transfers_started);
+    // A transfer stays on its link, so it never takes another admission slot
+    const admission = rig.running.proxy.admission;
+    try std.testing.expectEqual(@as(u32, 1), admission.active.load(.monotonic));
+    try std.testing.expectEqual(@as(u32, 0), admission.pending.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 1), admission.counters.admitted.load(.monotonic));
     try std.testing.expectEqual(@as(u32, 1), rig.b.chunk_requests.load(.acquire));
     try std.testing.expectEqual(@as(u32, 1), rig.b.spawns.load(.acquire));
     try std.testing.expectEqual(@as(usize, 2), rig.player.changes.items.len);

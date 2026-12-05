@@ -157,6 +157,7 @@ test "a forged login never reaches the backend" {
     setup.running.stop();
     try std.testing.expectEqual(@as(u64, 1), setup.running.stats().logins_rejected);
     try std.testing.expectEqual(@as(u64, 0), setup.running.stats().proxy_logins);
+    try std.testing.expectEqual(@as(u64, 0), setup.running.stats().backends_connected);
     try std.testing.expectEqual(@as(u32, 0), setup.backend.logins.load(.acquire));
 }
 
@@ -387,4 +388,91 @@ fn playThrough(allocator: *FailOnce, proxy_config: bifrost.Config, options: Runn
     player.spawn() catch return false;
     player.echo("hello") catch return false;
     return true;
+}
+
+test "logins past the pending cap are refused while players in game carry on" {
+    var setup: Setup = undefined;
+    setup.proxy_key = try managed.proxyKey(1);
+    setup.keys = try managed.keySet();
+    defer setup.keys.deinit();
+    try setup.backend.start(io, try trusted());
+    defer setup.backend.deinit();
+    var config = try managed.config(&.{setup.backend.address()});
+    config.max_pending_logins = 2;
+    try setup.running.start(io, config, setup.options());
+    defer setup.running.deinit();
+
+    const playing = try managed.Player.connect(io, setup.running.address(), 2);
+    defer playing.destroy();
+    try playing.login("Steve", "2535400000000001");
+    try playing.spawn();
+
+    var idle: [2]*managed.Player = undefined;
+    for (&idle, 3..) |*player, seed| {
+        player.* = try managed.Player.connect(io, setup.running.address(), @intCast(seed));
+        try player.*.settings(current_version);
+    }
+    // A turned-away player can lose the race and see its dial fail instead of the close
+    if (managed.Player.connect(io, setup.running.address(), 5)) |extra| {
+        defer extra.destroy();
+        try extra.awaitClosed();
+    } else |_| {}
+    try playing.echo("still here");
+    try std.testing.expectEqual(@as(u32, 1), setup.backend.logins.load(.acquire));
+
+    for (idle) |player| player.destroy();
+    try setup.running.waitForStat(.links_closed, 2);
+    const late = try managed.Player.connect(io, setup.running.address(), 6);
+    defer late.destroy();
+    try late.login("Alex", "2535400000000002");
+
+    setup.running.stop();
+    try std.testing.expectEqual(@as(u64, 1), setup.running.stats().sessions_rejected);
+    try std.testing.expectEqual(@as(u64, 2), setup.running.stats().backends_connected);
+}
+
+test "an account logging in again ends its older session" {
+    var setup: Setup = undefined;
+    try setup.start(try trusted());
+    defer setup.deinit();
+
+    const old = try managed.Player.connect(io, setup.running.address(), 2);
+    defer old.destroy();
+    try old.login("Steve", "2535400000000001");
+    try old.spawn();
+    const new = try managed.Player.connect(io, setup.running.address(), 3);
+    defer new.destroy();
+    try new.login("Steve", "2535400000000001");
+    try new.spawn();
+
+    while (old.received(.disconnect) == 0) try old.pump();
+    try old.awaitClosed();
+    try new.echo("hello");
+    try std.testing.expectEqual(@as(u64, 1), setup.running.proxy.admission.counters.displaced.load(.monotonic));
+}
+
+test "a player sending more packets than the rate allows is closed" {
+    var setup: Setup = undefined;
+    setup.proxy_key = try managed.proxyKey(1);
+    setup.keys = try managed.keySet();
+    defer setup.keys.deinit();
+    try setup.backend.start(io, try trusted());
+    defer setup.backend.deinit();
+    var config = try managed.config(&.{setup.backend.address()});
+    config.player_packets_per_second = 16;
+    try setup.running.start(io, config, setup.options());
+    defer setup.running.deinit();
+
+    const player = try managed.Player.connect(io, setup.running.address(), 2);
+    defer player.destroy();
+    try player.login("Steve", "2535400000000001");
+    try player.spawn();
+    var storage: [128][16]u8 = undefined;
+    var packets: [128][]const u8 = undefined;
+    for (&packets, &storage) |*packet, *buffer| packet.* = try managed.rawPacket(buffer, managed.game_packet_id, "spam");
+    try player.send(&packets);
+    try player.awaitClosed();
+
+    setup.running.stop();
+    try std.testing.expectEqual(@as(u64, 1), setup.running.stats().packet_floods);
 }

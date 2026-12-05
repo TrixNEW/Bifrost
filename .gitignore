@@ -7,3 +7,6 @@ zig-out/
 *.exe
 .DS_Store
 zig-pkg/
+.code-review-graph/
+.claude/
+.mcp.json

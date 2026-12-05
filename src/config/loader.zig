@@ -881,3 +881,28 @@ test "parse frees everything when allocation fails" {
         }
     }.run, .{});
 }
+
+test "config loader fuzz" {
+    const corpus = [_][]const u8{
+        "[[backend]]\naddress = \"127.0.0.1:19133\"\n",
+        "[server]\nmax_players = 10\n[protection]\nmode = \"enforce\"\nblock_ms = 5000\n[[backend]]\nname = \"a\"\naddress = \"[::1]:1\"\n",
+        "[limits]\nmax_pending_logins = 0\n",
+        "[[backend]]\naddress = \"host.example:19133\"\nidentity_key = \"x\"\n[routing]\njoin = [\"a\", \"b\"]\n",
+        "a = [[[[[[[[[[1]]]]]]]]]]\n",
+        "[x]\n[x]\nb = \"\\u0000\"\n",
+    };
+    try std.testing.fuzz({}, struct {
+        fn check(_: void, smith: *std.testing.Smith) !void {
+            var buffer: [2048]u8 = undefined;
+            const source = buffer[0..smith.slice(&buffer)];
+            var diag: Diagnostic = .{};
+            // Whatever the loader accepts must also pass the limits validate checks, short of the parts it leaves to startup
+            if (parse(std.testing.allocator, source, &diag)) |config| {
+                config.validate() catch |err| if (err == error.InvalidLimit) return err;
+            } else |err| switch (err) {
+                error.InvalidSyntax, error.InvalidConfig => try std.testing.expect(diag.message().len != 0),
+                else => return err,
+            }
+        }
+    }.check, .{ .corpus = &corpus });
+}

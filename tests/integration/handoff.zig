@@ -547,7 +547,9 @@ test "eight players moving at once keep transfer time and memory flat" {
     for (players[1..], 3..) |*player, seed| {
         player.* = try Player.connect(io, rig.running.address(), @intCast(seed));
         joined += 1;
-        try player.*.login("Alex", "2535400000000002");
+        // A second login on one account displaces the first, so each player needs its own XUID
+        var xuid: [16]u8 = undefined;
+        try player.*.login("Alex", try std.fmt.bufPrint(&xuid, "25354000000000{d:0>2}", .{seed}));
         try player.*.spawn();
         // The echo only comes back once the proxy has the player in game
         try player.*.echo("joined");

@@ -205,7 +205,7 @@ pub const Player = struct {
                     continue;
                 };
                 try self.kinds.append(gpa, kind);
-                if (protocol.actor_refs.packets.contains(kind)) {
+                if (protocol.actor_refs.packets.contains(kind) or kind == .virtual_container_open or kind == .virtual_container_close) {
                     try self.actor_packets.ensureUnusedCapacity(gpa, 1);
                     self.actor_packets.appendAssumeCapacity(try gpa.dupe(u8, packet.bytes));
                 }

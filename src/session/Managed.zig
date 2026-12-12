@@ -713,6 +713,8 @@ fn relayFromPlayer(self: *Managed, ends: Ends, packets: *bedwire.Packets, frame:
         if (kind == .player_action and (self.syncing or self.unacked_changes != 0) and Handoff.isAck(try decode(packet.bytes))) {
             if (self.syncing and self.takeHandoffAck()) continue;
             self.unacked_changes -|= 1;
+        } else if (kind == .virtual_container_close and try self.closedElsewhere(ends, packet.bytes)) {
+            continue;
         } else if (self.syncing and Handoff.staleDuringSync(kind)) continue;
         if (self.upstream.phase != .ready) {
             try self.early.push(self.gpa, packet.bytes);
@@ -734,6 +736,18 @@ fn relayFromPlayer(self: *Managed, ends: Ends, packets: *bedwire.Packets, frame:
         defer arena.deinit();
         if (self.advertise(arena.allocator(), plugins, null)) |packet| try self.sendToPlayer(ends, &.{packet});
     };
+}
+
+// A close for a screen of a backend the player left never reaches the current one. The proxy confirms
+// those it asked for in the old backend's place.
+fn closedElsewhere(self: *Managed, ends: Ends, packet: []const u8) !bool {
+    const close = try typed(try decode(packet), .virtual_container_close);
+    if (self.client_state.closedForProxy(close)) {
+        var buffer: [32]u8 = undefined;
+        try self.sendToPlayer(ends, &.{try encodeTyped(&buffer, .{ .virtual_container_close = .{ .session_id = close.session_id, .kind = .confirmed, .cause = .unknown } })});
+        return true;
+    }
+    return !self.client_state.ownsVirtual(close.session_id);
 }
 
 pub fn startSync(self: *Managed, handoff_acks: u8, target_dimension: i32) void {

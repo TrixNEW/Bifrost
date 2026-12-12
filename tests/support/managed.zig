@@ -335,6 +335,7 @@ pub const Backend = struct {
     disconnects: std.atomic.Value(u32) = .init(0),
     sub_chunk_requests: std.atomic.Value(u32) = .init(0),
     commands: std.atomic.Value(u32) = .init(0),
+    virtual_closes: std.atomic.Value(u32) = .init(0),
     cache_reports: std.atomic.Value(u32) = .init(0),
     cache_supported: std.atomic.Value(bool) = .init(false),
     hold_spawn: std.atomic.Value(bool) = .init(false),
@@ -667,6 +668,11 @@ pub const Backend = struct {
                 try sendScene(connection);
                 continue;
             }
+            if (std.mem.endsWith(u8, packet.bytes, "virtual")) {
+                const slot: protocol.types.NetworkItemStackDescriptor = .{ .id = 0, .stack_size = 0, .aux_value = 0, .net_id_variant = null, .block_runtime_id = 0, .user_data_buffer = "" };
+                try sendFrame(session, carrier, &.{try typedPacket(&buffer, .{ .virtual_container_open = .{ .container_id = 4, .session_id = 1, .title = "Shop", .slots = .init(&.{slot}) } })});
+                continue;
+            }
             if (std.mem.endsWith(u8, packet.bytes, "late")) {
                 var items: [256]u8 = undefined;
                 try sendFrame(session, carrier, &.{try sample.itemRegistry(&items, .{ .custom_item = "custom:late" })});
@@ -677,6 +683,7 @@ pub const Backend = struct {
             continue;
         }) {
             .text => try sendFrame(session, carrier, &.{packet.bytes}),
+            .virtual_container_close => _ = self.virtual_closes.fetchAdd(1, .release),
             .script_message => {
                 const script = (try protocol.Current.decodeBorrowed(packet.bytes, .{})).value.typed.script_message;
                 try std.testing.expectEqualStrings("suko:staff_rank", script.message_id);

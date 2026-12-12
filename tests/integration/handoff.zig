@@ -279,6 +279,52 @@ test "what the old backend showed is cleared once, before the new world" {
     try std.testing.expectEqual(@as(usize, 1), player.received(.container_close));
 }
 
+const Received = struct {
+    player: *Player,
+    kind: protocol.PacketKind,
+    at_least: usize,
+
+    fn reached(self: Received) bool {
+        return self.player.received(self.kind) >= self.at_least;
+    }
+};
+
+fn virtualClosed(buffer: []u8, cause: protocol.packets.virtual_container_close.VirtualContainerCloseCause) ![]const u8 {
+    return managed.typedPacket(buffer, .{ .virtual_container_close = .{ .session_id = 1, .kind = .closed, .cause = cause } });
+}
+
+test "a virtual container the old backend left open is closed and confirmed by the proxy alone" {
+    var rig: Rig = undefined;
+    try rig.start(.{});
+    defer rig.deinit();
+    const player = rig.player;
+    var buffers: [4][128]u8 = undefined;
+    try player.send(&.{try managed.rawPacket(&buffers[0], managed.game_packet_id, "virtual")});
+    try rig.pumpUntil(Received{ .player = player, .kind = .virtual_container_open, .at_least = 1 }, Received.reached);
+
+    try moveTo(&rig, 1, 1);
+    try std.testing.expectEqual(@as(usize, 1), player.received(.virtual_container_close));
+    try std.testing.expect(player.lastIndex(.virtual_container_close).? < std.mem.indexOfScalar(protocol.PacketKind, player.kinds.items, .change_dimension).?);
+
+    // The answer and a late duplicate of it are the proxy's, and the target reuses the session id
+    try player.send(&.{ try virtualClosed(&buffers[0], .server_requested), try virtualClosed(&buffers[1], .server_requested) });
+    try rig.pumpUntil(Received{ .player = player, .kind = .virtual_container_close, .at_least = 2 }, Received.reached);
+    try player.send(&.{try managed.rawPacket(&buffers[0], managed.game_packet_id, "virtual")});
+    try rig.pumpUntil(Received{ .player = player, .kind = .virtual_container_open, .at_least = 2 }, Received.reached);
+    try player.send(&.{try virtualClosed(&buffers[0], .user_closed)});
+    try fixtures.waitFor(io, &rig.b.virtual_closes, 1);
+    try player.send(&.{try managed.typedPacket(&buffers[1], .{ .command_request = .{
+        .command = "/say hi",
+        .origin = .{ .type = "player", .uuid = @splat(0), .request_id = "", .player_id = 0 },
+        .is_internal = false,
+        .version = "latest",
+    } })});
+    try fixtures.waitFor(io, &rig.b.commands, 1);
+    try std.testing.expectEqual(@as(u32, 1), rig.b.virtual_closes.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 0), rig.a.virtual_closes.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 2), player.received(.virtual_container_close));
+}
+
 test "gameplay actions from before the handoff stay off the target" {
     var rig: Rig = undefined;
     try rig.start(.{});

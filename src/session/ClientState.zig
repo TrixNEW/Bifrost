@@ -14,6 +14,8 @@ const max_bosses = 64;
 const max_objectives = 64;
 const max_objective_bytes = 4096;
 const max_effects = 256;
+// One per transfer that interrupted a screen, so only rapid repeated transfers ever fill it
+const max_closing = 4;
 const hud_elements = 13;
 pub const stop_rain = 3003;
 pub const stop_thunder = 3004;
@@ -27,7 +29,10 @@ objective_bytes: std.ArrayList(u8) = .empty,
 objective_lengths: std.ArrayList(u16) = .empty,
 effects: std.StaticBitSet(max_effects) = .empty,
 container: ?struct { id: i8, kind: i8 } = null,
-virtual_session: ?u64 = null,
+virtual: ?struct { session: u64, state: enum { open, close_requested, closed } } = null,
+// Sessions the proxy asked the client to close for a backend it has left: their answers end here
+closing: [max_closing]u64 = undefined,
+closing_len: u8 = 0,
 own_runtime_id: u64 = 0,
 fog: bool = false,
 input_locked: bool = false,
@@ -79,8 +84,14 @@ pub fn observe(self: *ClientState, gpa: std.mem.Allocator, packet: protocol.Borr
         .remove_objective => |p| self.removeObjective(p.objective_name),
         .container_open => |p| self.container = .{ .id = p.container_id, .kind = p.container_type },
         .container_close => self.container = null,
-        .virtual_container_open => |p| self.virtual_session = p.session_id,
-        .virtual_container_close => |p| if (p.kind == .confirmed) self.virtualContainerClosed(p.session_id),
+        .virtual_container_open => |p| self.virtual = .{ .session = p.session_id, .state = .open },
+        .virtual_container_close => |p| if (self.virtual) |*virtual| if (virtual.session == p.session_id) switch (p.kind) {
+            .request => if (virtual.state == .open) {
+                virtual.state = .close_requested;
+            },
+            .confirmed => self.virtual = null,
+            else => {},
+        },
         .player_fog => |p| self.fog = p.fog_stack.len != 0,
         .update_client_input_locks => |p| self.input_locked = p.input_lock_component_data != 0,
         .level_event => |p| switch (p.event_id) {
@@ -100,14 +111,50 @@ pub fn containerClosed(self: *ClientState) void {
     self.container = null;
 }
 
+/// The client closed a screen, which stays tracked until its backend confirms
 pub fn virtualContainerClosed(self: *ClientState, session_id: u64) void {
-    if (self.virtual_session == session_id) self.virtual_session = null;
+    if (self.virtual) |*virtual| if (virtual.session == session_id) {
+        virtual.state = .closed;
+    };
+}
+
+/// Whether a client's close answers one the proxy asked for, so it belongs to no backend. Session ids repeat
+/// across backends: a reused one is the current backend's unless the close could only answer the proxy.
+pub fn closedForProxy(self: *ClientState, close: packets.virtual_container_close.Packet) bool {
+    if (close.kind != .closed) return false;
+    const index = std.mem.indexOfScalar(u64, self.closing[0..self.closing_len], close.session_id) orelse return false;
+    if (self.virtual) |virtual| if (virtual.session == close.session_id and (close.cause != .server_requested or virtual.state == .close_requested)) return false;
+    std.mem.copyForwards(u64, self.closing[index .. self.closing_len - 1], self.closing[index + 1 .. self.closing_len]);
+    self.closing_len -= 1;
+    return true;
+}
+
+/// Closes for any other session name a screen of a backend the player left. Untracked state can't tell.
+pub fn ownsVirtual(self: *const ClientState, session_id: u64) bool {
+    const virtual = self.virtual orelse return self.untracked;
+    return self.untracked or virtual.session == session_id;
+}
+
+fn awaitClose(self: *ClientState, session_id: u64) void {
+    if (self.closing_len == max_closing) {
+        std.mem.copyForwards(u64, self.closing[0 .. max_closing - 1], self.closing[1..]);
+        self.closing_len -= 1;
+    }
+    self.closing[self.closing_len] = session_id;
+    self.closing_len += 1;
 }
 
 pub fn reset(self: *ClientState, emitter: *Outbox) !void {
     const gpa = emitter.gpa;
     if (self.container) |container| try emitter.emit(.{ .container_close = .{ .container_id = container.id, .container_type = container.kind, .server_initiated_close = true } });
-    if (self.virtual_session) |session_id| try emitter.emit(.{ .virtual_container_close = .{ .session_id = session_id, .kind = .request, .cause = .server_requested } });
+    if (self.virtual) |virtual| switch (virtual.state) {
+        .open => {
+            try emitter.emit(.{ .virtual_container_close = .{ .session_id = virtual.session, .kind = .request, .cause = .server_requested } });
+            self.awaitClose(virtual.session);
+        },
+        .close_requested => self.awaitClose(virtual.session),
+        .closed => try emitter.emit(.{ .virtual_container_close = .{ .session_id = virtual.session, .kind = .confirmed, .cause = .unknown } }),
+    };
     for (self.entities.items) |id| try emitter.emit(.{ .remove_actor = .{ .target_actor_id = id } });
     if (self.players.items.len != 0) {
         const entries = try gpa.alloc(packets.player_list.PlayerListEntriesItem, self.players.items.len);
@@ -185,7 +232,7 @@ fn forget(self: *ClientState) void {
     self.objective_lengths.clearRetainingCapacity();
     self.effects = .empty;
     self.container = null;
-    self.virtual_session = null;
+    self.virtual = null;
     self.fog = false;
     self.input_locked = false;
     self.raining = false;
@@ -291,28 +338,112 @@ test "a closed container is not closed again" {
     try std.testing.expectEqualSlices(protocol.PacketKind, &always_reset, try resetKinds(&state, &kinds));
 }
 
-test "a virtual container left open is closed with a server request, once" {
-    var state: ClientState = .{};
-    defer state.deinit(std.testing.allocator);
+fn openVirtual(state: *ClientState, session_id: u64) !void {
     const slot: protocol.types.NetworkItemStackDescriptor = .{ .id = 0, .stack_size = 0, .aux_value = 0, .net_id_variant = null, .block_runtime_id = 0, .user_data_buffer = "" };
-    try observed(&state, .{ .virtual_container_open = .{ .container_id = 9, .session_id = 5, .title = "Shop", .slots = .init(&.{slot}) } });
+    try observed(state, .{ .virtual_container_open = .{ .container_id = 9, .session_id = session_id, .title = "Shop", .slots = .init(&.{slot}) } });
+}
+
+fn virtualReset(state: *ClientState) !?packets.virtual_container_close.Packet {
     var outbox: Outbox = .init(std.testing.allocator);
     defer outbox.deinit();
     try state.reset(&outbox);
-    var packets_out: [8][]const u8 = undefined;
-    const close = (try Current.decodeBorrowed(outbox.slices(0, &packets_out)[0], .{})).value.typed.virtual_container_close;
-    try std.testing.expectEqual(@as(u64, 5), close.session_id);
-    try std.testing.expectEqual(.request, close.kind);
-    try std.testing.expectEqual(.server_requested, close.cause);
+    var packets_out: [24][]const u8 = undefined;
+    const first = (try Current.decodeBorrowed(outbox.slices(0, &packets_out)[0], .{})).value.typed;
+    return if (first == .virtual_container_close) first.virtual_container_close else null;
+}
+
+fn clientClosed(session_id: u64, cause: packets.virtual_container_close.VirtualContainerCloseCause) packets.virtual_container_close.Packet {
+    return .{ .session_id = session_id, .kind = .closed, .cause = cause };
+}
+
+test "a virtual container left open is closed by the proxy, which takes the one answer" {
+    var state: ClientState = .{};
+    defer state.deinit(std.testing.allocator);
+    try openVirtual(&state, 5);
+    try std.testing.expectEqual(packets.virtual_container_close.Packet{ .session_id = 5, .kind = .request, .cause = .server_requested }, (try virtualReset(&state)).?);
     var kinds: [8]protocol.PacketKind = undefined;
     try std.testing.expectEqualSlices(protocol.PacketKind, &always_reset, try resetKinds(&state, &kinds));
 
-    try observed(&state, .{ .virtual_container_open = .{ .container_id = 9, .session_id = 6, .title = "Shop", .slots = .init(&.{slot}) } });
-    state.virtualContainerClosed(5);
-    try observed(&state, .{ .virtual_container_close = .{ .session_id = 6, .kind = .request, .cause = .server_requested } });
-    try std.testing.expectEqual(@as(?u64, 6), state.virtual_session);
-    try observed(&state, .{ .virtual_container_close = .{ .session_id = 6, .kind = .confirmed, .cause = .unknown } });
-    try std.testing.expectEqualSlices(protocol.PacketKind, &always_reset, try resetKinds(&state, &kinds));
+    try std.testing.expect(!state.closedForProxy(.{ .session_id = 5, .kind = .request, .cause = .server_requested }));
+    try std.testing.expect(!state.closedForProxy(clientClosed(4, .server_requested)));
+    try std.testing.expect(state.closedForProxy(clientClosed(5, .server_requested)));
+    try std.testing.expect(!state.closedForProxy(clientClosed(5, .server_requested)));
+    try std.testing.expect(!state.ownsVirtual(5));
+    try openVirtual(&state, 6);
+    try std.testing.expect(state.ownsVirtual(6));
+    try std.testing.expect(!state.ownsVirtual(5));
+    state.untracked = true;
+    try std.testing.expect(state.ownsVirtual(5));
+}
+
+test "a close the client made but its backend never confirmed is confirmed on transfer" {
+    var state: ClientState = .{};
+    defer state.deinit(std.testing.allocator);
+    try openVirtual(&state, 3);
+    state.virtualContainerClosed(2);
+    state.virtualContainerClosed(3);
+    try std.testing.expectEqual(packets.virtual_container_close.Packet{ .session_id = 3, .kind = .confirmed, .cause = .unknown }, (try virtualReset(&state)).?);
+    try std.testing.expect(!state.closedForProxy(clientClosed(3, .user_closed)));
+
+    try openVirtual(&state, 3);
+    try observed(&state, .{ .virtual_container_close = .{ .session_id = 3, .kind = .confirmed, .cause = .unknown } });
+    try std.testing.expectEqual(null, try virtualReset(&state));
+}
+
+test "a close the old backend already requested is answered to the proxy without another request" {
+    var state: ClientState = .{};
+    defer state.deinit(std.testing.allocator);
+    try openVirtual(&state, 8);
+    try observed(&state, .{ .virtual_container_close = .{ .session_id = 7, .kind = .request, .cause = .server_requested } });
+    try std.testing.expectEqual(.open, state.virtual.?.state);
+    try observed(&state, .{ .virtual_container_close = .{ .session_id = 8, .kind = .request, .cause = .server_requested } });
+    try std.testing.expectEqual(null, try virtualReset(&state));
+    try std.testing.expect(state.closedForProxy(clientClosed(8, .server_requested)));
+}
+
+test "a session id the next backend reuses is told apart from the answer to the proxy" {
+    var state: ClientState = .{};
+    defer state.deinit(std.testing.allocator);
+    try openVirtual(&state, 1);
+    _ = try virtualReset(&state);
+    try openVirtual(&state, 1);
+    // The user closing the new screen, or failing to show it, is the new backend's
+    try std.testing.expect(!state.closedForProxy(clientClosed(1, .user_closed)));
+    try std.testing.expect(!state.closedForProxy(clientClosed(1, .ui_creation_failed)));
+    // Only the proxy asked this client to close session 1
+    try std.testing.expect(state.closedForProxy(clientClosed(1, .server_requested)));
+    try std.testing.expectEqual(.open, state.virtual.?.state);
+
+    _ = try virtualReset(&state);
+    try openVirtual(&state, 1);
+    try observed(&state, .{ .virtual_container_close = .{ .session_id = 1, .kind = .request, .cause = .server_requested } });
+    // The first answer goes to the backend that asked, the second to the proxy
+    try std.testing.expect(!state.closedForProxy(clientClosed(1, .server_requested)));
+    state.virtualContainerClosed(1);
+    try std.testing.expect(state.closedForProxy(clientClosed(1, .server_requested)));
+    try std.testing.expect(!state.closedForProxy(clientClosed(1, .server_requested)));
+}
+
+test "repeated transfers before the client answers keep every answer, within a bound" {
+    var state: ClientState = .{};
+    defer state.deinit(std.testing.allocator);
+    for (1..max_closing + 3) |session| {
+        try openVirtual(&state, session);
+        try std.testing.expectEqual(@as(u64, session), (try virtualReset(&state)).?.session_id);
+        try std.testing.expect(state.closing_len <= max_closing);
+    }
+    try std.testing.expect(!state.closedForProxy(clientClosed(1, .server_requested)));
+    try std.testing.expect(!state.closedForProxy(clientClosed(2, .server_requested)));
+    for (3..max_closing + 3) |session| try std.testing.expect(state.closedForProxy(clientClosed(session, .server_requested)));
+    try std.testing.expectEqual(0, state.closing_len);
+
+    for (0..2) |_| {
+        try openVirtual(&state, 4);
+        _ = try virtualReset(&state);
+    }
+    try std.testing.expect(state.closedForProxy(clientClosed(4, .server_requested)));
+    try std.testing.expect(state.closedForProxy(clientClosed(4, .server_requested)));
+    try std.testing.expect(!state.closedForProxy(clientClosed(4, .server_requested)));
 }
 
 test "the player's own inventory closes with its signed container type" {

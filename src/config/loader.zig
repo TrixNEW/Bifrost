@@ -354,6 +354,16 @@ fn readNetherNet(config: *Config, section: *const toml.Table, diag: *Diagnostic)
             if (eql(mode, "private")) {
                 config.private_backend_ice = true;
             } else if (!eql(mode, "shared")) return fail(diag, key, "expected shared or private", .{});
+        } else if (eql(key.name.?, "sctp_recovery_profile")) {
+            const profile = try string(diag, key, value);
+            config.sctp_recovery_profile = if (eql(profile, "default"))
+                .default
+            else if (eql(profile, "balanced"))
+                .balanced
+            else if (eql(profile, "fast"))
+                .fast
+            else
+                return fail(diag, key, "expected default, balanced or fast", .{});
         } else if (eql(key.name.?, "max_negotiations")) {
             config.max_negotiations = try integer(u32, diag, key, value, 1, 1024);
         } else if (eql(key.name.?, "max_negotiations_per_ip")) {

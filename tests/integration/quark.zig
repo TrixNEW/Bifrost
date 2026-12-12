@@ -15,7 +15,7 @@ const client_data =
     \\"CapeImageWidth":0,"CapeOnClassicSkin":false,"ClientEditorConnectionIntent":0,
     \\"ClientIsEditorCapable":false,"ClientRandomId":1,"CompatibleWithClientSideChunkGen":false,
     \\"CurrentInputMode":1,"DefaultInputMode":1,"DeviceId":"integration","DeviceModel":"integration",
-    \\"DeviceOS":7,"FilterProfanity":false,"GameVersion":"1.26.60","GraphicsMode":0,"GuiScale":0,
+    \\"DeviceOS":7,"FilterProfanity":false,"GameVersion":"1.26.70","GraphicsMode":0,"GuiScale":0,
     \\"LanguageCode":"en_US","MaxViewDistance":8,"MemoryTier":0,"PersonaPieces":[],"PersonaSkin":false,
     \\"PieceTintColors":[],"PlatformOfflineId":"","PlatformOnlineId":"","PlatformType":0,
     \\"PremiumSkin":false,"ProfileHash":"","SelfSignedId":"00000000-0000-4000-8000-000000000001",

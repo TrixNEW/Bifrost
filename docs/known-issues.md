@@ -8,9 +8,9 @@ What's open as of 2.0.0-rc.16. Details live in the linked docs.
   and nethernet-zig. Neither a vanilla Bedrock client joining Bifrost nor a full Bifrost-to-Quark session has
   been run. The Quark login path was checked by verifying a bedwire-built login with Quark's own code. See
   [Real-client checks](testing.md#real-client-checks) for the procedure.
-- **Bifrost speaks Minecraft 1.26.60 (protocol 2225) only.** Packet codecs come from protocol-zig, which
+- **Bifrost speaks Minecraft 1.26.70 (protocol 2259) only.** Packet codecs come from protocol-zig, which
   follows one stable protocol at a time. A client on another version gets a PlayStatus saying which side is
-  outdated, and raw packets from plugins have to use the 1.26.60 layouts.
+  outdated, and raw packets from plugins have to use the 1.26.70 layouts.
 - **No AddressSanitizer run of the native libraries.** The full suite passes on Windows and Linux in Debug,
   ReleaseSafe and ReleaseFast, and under ThreadSanitizer on Linux (`tools/tsan.sh`), which only instruments the
   Zig code. Building libdatachannel with ASan (`NETHERNET_SANITIZER_FLAGS`) and preloading the runtime into the

@@ -31,6 +31,8 @@ udp_mux = false
 # Use "private" when every backend is reachable over private networking. Dials then use local interfaces
 # and ephemeral UDP ports without inheriting the player-facing ICE bind, STUN/TURN, UDP range or mux.
 backend_ice = "shared"
+# How soon NetherNet players retry lost data: default, balanced or fast. RakNet players ignore it
+sctp_recovery_profile = "default"
 # Handshakes in flight at once, and per address so one IP can't take them all
 max_negotiations = 32
 max_negotiations_per_ip = 4

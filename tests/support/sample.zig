@@ -150,7 +150,7 @@ pub fn packStack(buffer: []u8, content: Content) ![]const u8 {
         .texture_pack_list = if (content.pack != null) .init(&packs) else .empty,
         .base_game_version = "",
         .experiments = .{ .toggles = .empty, .experiments_ever_toggled = false },
-        .include_editor_packs = false,
+        .editor_pack_types = .none,
     } });
 }
 

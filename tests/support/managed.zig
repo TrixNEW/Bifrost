@@ -689,13 +689,14 @@ pub const Backend = struct {
             },
             .request_network_settings => {
                 try sendFrame(session, carrier, &.{try typedPacket(&buffer, .{ .network_settings = .{
-                    .compression_threshold = 0,
+                    .compression_threshold = 1,
                     .compression_algorithm = if (self.deflate) .zlib else .snappy,
                     .client_throttle_enabled = false,
                     .client_throttle_threshold = 0,
                     .client_throttle_scalar = 0,
+                    .sctp_recovery_profile = .fast,
                 } })});
-                try session.negotiateCompression(if (self.deflate) .deflate else .snappy, 0);
+                try session.negotiateCompression(if (self.deflate) .deflate else .snappy, 1);
             },
             .login => {
                 var identity = session.authenticateLoginPacket(gpa, packet, .{ .certificate_chain = .{

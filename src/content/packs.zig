@@ -85,7 +85,7 @@ fn testStack(list: []const StackPack) Stack {
         .texture_pack_list = .init(list),
         .base_game_version = "",
         .experiments = .{ .toggles = .empty, .experiments_ever_toggled = false },
-        .include_editor_packs = false,
+        .editor_pack_types = .none,
     };
 }
 

@@ -115,6 +115,7 @@ pub fn create(gpa: std.mem.Allocator, io: std.Io, config: Config, options: Optio
     if (managed) |*shared| {
         shared.transfers = config.backend_count > 1;
         shared.external_transfers = config.external_transfers;
+        shared.sctp_recovery_profile = config.sctp_recovery_profile;
     }
 
     self.* = .{

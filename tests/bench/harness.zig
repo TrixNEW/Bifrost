@@ -321,11 +321,12 @@ pub const Frames = struct {
         const settings = try plain(gpa, try encode(buffer, .{
             .header = .{ .packet_id = Current.packetId(.network_settings).? },
             .packet = .{ .network_settings = .{
-                .compression_threshold = 0,
+                .compression_threshold = 1,
                 .compression_algorithm = .snappy,
                 .client_throttle_enabled = false,
                 .client_throttle_threshold = 0,
                 .client_throttle_scalar = 0,
+                .sctp_recovery_profile = .default,
             } },
         }));
         errdefer gpa.free(settings);
@@ -366,7 +367,7 @@ pub const Frames = struct {
         var writer = bedwire.framing.batch.Writer.init(raw, limits);
         try writer.append(packet);
         var codec = bedwire.compression.Compression.init(.{});
-        try codec.negotiate(.snappy, 0);
+        try codec.negotiate(.snappy, 1);
         const scratch = try gpa.create(bedwire.compression.Scratch);
         defer gpa.destroy(scratch);
         const frame = try gpa.alloc(u8, packet.len * 2 + 64);

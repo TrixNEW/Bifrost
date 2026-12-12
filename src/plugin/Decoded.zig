@@ -104,7 +104,7 @@ pub fn encode(header: protocol.packet.Header, packet_type: abi.PacketType, data:
                 .translate, .popup, .jukebox_popup => {
                     if (source.len != 0) return error.InvalidArgument;
                     for (text.parameters[0..text.parameter_count], parameters[0..text.parameter_count]) |parameter, *target| target.* = try string(parameter, 65536, out);
-                    body = .{ .message_and_params = .{ .message_type = message_type, .message = message, .parameter_list = .init(parameters[0..text.parameter_count]) } };
+                    body = .{ .message_and_params = .{ .message_type = message_type, .message = message, .parameter_list = .init(parameters[0..text.parameter_count]), .queue = false } };
                 },
                 else => {
                     if (source.len != 0 or text.parameter_count != 0) return error.InvalidArgument;

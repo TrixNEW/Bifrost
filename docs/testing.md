@@ -31,7 +31,7 @@ The test checks direct admission, managed login, spawning, chunk-radius changes,
 
 ## Real-client checks
 
-These checks need a Bedrock 1.26.60 client signed in to Xbox and Microsoft's signing keys.
+These checks need a Bedrock 1.26.70 client signed in to Xbox and Microsoft's signing keys.
 
 1. Start Quark with `xbox-auth = true` on a private address, say `10.0.0.2:19133`, and note its log.
 2. Configure Bifrost as in the [setup guide](setup.md): managed sessions, `[auth] mode = "verify"`, Quark as the

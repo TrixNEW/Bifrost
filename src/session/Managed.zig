@@ -78,6 +78,7 @@ pub const Shared = struct {
     player_packets_per_second: u32 = 0,
     backends: []const Backend = &.{},
     external_transfers: bool = false,
+    sctp_recovery_profile: protocol.packets.network_settings.SctpRecoveryProfile = .default,
 
     pub fn init(gpa: std.mem.Allocator, key: Ecdsa.KeyPair, keys: *Keys) !Shared {
         // libdeflate's level 1 is about twice as fast as its level 3 with the same output on game traffic
@@ -658,6 +659,7 @@ fn answerSettings(self: *Managed, ends: Ends, packet: bedwire.Packet) !void {
         .client_throttle_enabled = false,
         .client_throttle_threshold = 0,
         .client_throttle_scalar = 0,
+        .sctp_recovery_profile = self.shared.sctp_recovery_profile,
     } })});
     try self.player.negotiateCompression(player_compression, player_compression_threshold);
     self.player_phase = .login;

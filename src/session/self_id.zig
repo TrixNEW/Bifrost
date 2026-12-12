@@ -82,15 +82,41 @@ test "ids in a packet 1.26.60 added are swapped too" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const swap: Swap = .{ .client = .{ .runtime = 1, .unique = -1 }, .backend = .{ .runtime = 300, .unique = 4000 } };
-    var buffer: [64]u8 = undefined;
+    var buffer: [96]u8 = undefined;
     const seated: protocol.typed.Packet = .{ .set_passenger_of_block = .{ .passenger = 4000, .passenger_of_block_data = .{
         .block_pos = .{ .x = 1, .y = 2, .z = 3 },
         .offset = .{ .x = 0, .y = 0, .z = 0 },
         .rotation = 90,
         .rotation_limit = 180,
         .emote_type = .riding,
+        .block_type = 0,
+        .pack_uuid = @splat(0),
     } } };
     const moved = (try swapPacket(arena.allocator(), swap, try encode(&buffer, seated))).?.packet.set_passenger_of_block;
     try std.testing.expectEqual(@as(i64, -1), moved.passenger);
     try std.testing.expectEqual(@as(f32, 90), moved.passenger_of_block_data.?.rotation);
+}
+
+test "sounds attached to the player in 1.26.70 follow its runtime id" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const swap: Swap = .{ .client = .{ .runtime = 1, .unique = -1 }, .backend = .{ .runtime = 300, .unique = 4000 } };
+    var buffer: [64]u8 = undefined;
+    const sound: protocol.typed.Packet = .{ .play_sound = .{
+        .name = "note.harp",
+        .position = .{ .x = 0, .y = 0, .z = 0 },
+        .volume = 1,
+        .pitch = 1,
+        .loop_count = 0,
+        .bypass_listener_range_check = false,
+        .server_sound_handle = null,
+        .playback_position_seconds = null,
+        .start_delay_seconds = null,
+        .attach_options = 300,
+    } };
+    const attached = (try swapPacket(arena.allocator(), swap, try encode(&buffer, sound))).?.packet.play_sound;
+    try std.testing.expectEqual(@as(?u64, 1), attached.attach_options);
+    var other = sound;
+    other.play_sound.attach_options = 77;
+    try std.testing.expectEqual(null, try swapPacket(arena.allocator(), swap, try encode(&buffer, other)));
 }

@@ -1,5 +1,6 @@
 const std = @import("std");
 const nethernet = @import("nethernet");
+const SctpRecoveryProfile = @import("bedrock_protocol").packets.network_settings.SctpRecoveryProfile;
 const Backend = @import("../backend/Backend.zig");
 const content = @import("../content/policy.zig");
 const log = @import("../log.zig");
@@ -93,6 +94,7 @@ advertise_lens: [max_advertise_addresses]u8 = undefined,
 advertise_count: usize = 0,
 udp_mux: bool = false,
 private_backend_ice: bool = false,
+sctp_recovery_profile: SctpRecoveryProfile = .default,
 max_negotiations: u32 = 32,
 max_negotiations_per_ip: u32 = 4,
 max_joins_per_second: u32 = 128,

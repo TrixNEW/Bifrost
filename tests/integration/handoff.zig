@@ -87,7 +87,7 @@ test "the old backend's last dimension change isn't taken for the handoff's" {
 }
 
 fn backendTransfer(buffer: []u8, host: []const u8, port: u16) ![]const u8 {
-    return managed.typedPacket(buffer, .{ .transfer = .{ .server_address = host, .server_port = port, .reload_world = false, .gatherings_configuration = null } });
+    return managed.typedPacket(buffer, .{ .transfer = .{ .server_address = host, .server_port = port, .reload_world = false, .gatherings_configuration = null, .server_transfer_settings = null } });
 }
 
 test "a backend's Transfer to another listed backend becomes a proxy transfer" {

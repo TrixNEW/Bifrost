@@ -26,8 +26,8 @@
             .lazy = true,
         },
         .bedrock_protocol = .{
-            .url = "git+https://github.com/Bedrock-Phanatics/protocol-zig#253992345408ecea3bcb47095ef04a2e0155bc7a",
-            .hash = "bedrock_protocol-0.11.0-LNPkamlKDgDBinuaNIaR7eay52xQnCcDXNmDaS_f-ogw",
+            .url = "git+https://github.com/Bedrock-Phanatics/protocol-zig#228b38e03e3b967efc6bf1b27e42780236441034",
+            .hash = "bedrock_protocol-0.11.0-LNPkajNMDgCRqo61koUGcS1oT0JaUi1hgWfl0ZvRhnju",
         },
     },
     .paths = .{

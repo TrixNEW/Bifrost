@@ -489,6 +489,10 @@ fn sentToBackend(self: *Managed, kind: ?protocol.PacketKind, packet: []const u8)
         },
         .client_cache_status => self.cache_supported = (try typed(try decode(packet), .client_cache_status)).is_cache_supported,
         .container_close => self.client_state.containerClosed(),
+        .virtual_container_close => {
+            const close = try typed(try decode(packet), .virtual_container_close);
+            if (close.kind == .closed) self.client_state.virtualContainerClosed(close.session_id);
+        },
         .resource_pack_client_response => {
             const response = try typed(try decode(packet), .resource_pack_client_response);
             return if (response.response == .resource_pack_stack_finished) .waiting_for_start_game else null;

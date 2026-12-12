@@ -27,6 +27,7 @@ objective_bytes: std.ArrayList(u8) = .empty,
 objective_lengths: std.ArrayList(u16) = .empty,
 effects: std.StaticBitSet(max_effects) = .empty,
 container: ?struct { id: i8, kind: i8 } = null,
+virtual_session: ?u64 = null,
 own_runtime_id: u64 = 0,
 fog: bool = false,
 input_locked: bool = false,
@@ -46,7 +47,7 @@ pub fn deinit(self: *ClientState, gpa: std.mem.Allocator) void {
 
 pub fn tracks(kind: ?protocol.PacketKind) bool {
     return switch (kind orelse return false) {
-        .add_actor, .add_player, .add_item_actor, .add_painting, .remove_actor, .player_list, .mob_effect, .boss_event, .set_display_objective, .remove_objective, .container_open, .container_close, .player_fog, .update_client_input_locks, .level_event, .set_hud, .camera_instruction => true,
+        .add_actor, .add_player, .add_item_actor, .add_painting, .remove_actor, .player_list, .mob_effect, .boss_event, .set_display_objective, .remove_objective, .container_open, .container_close, .virtual_container_open, .virtual_container_close, .player_fog, .update_client_input_locks, .level_event, .set_hud, .camera_instruction => true,
         else => false,
     };
 }
@@ -78,6 +79,8 @@ pub fn observe(self: *ClientState, gpa: std.mem.Allocator, packet: protocol.Borr
         .remove_objective => |p| self.removeObjective(p.objective_name),
         .container_open => |p| self.container = .{ .id = p.container_id, .kind = p.container_type },
         .container_close => self.container = null,
+        .virtual_container_open => |p| self.virtual_session = p.session_id,
+        .virtual_container_close => |p| if (p.kind == .confirmed) self.virtualContainerClosed(p.session_id),
         .player_fog => |p| self.fog = p.fog_stack.len != 0,
         .update_client_input_locks => |p| self.input_locked = p.input_lock_component_data != 0,
         .level_event => |p| switch (p.event_id) {
@@ -97,9 +100,14 @@ pub fn containerClosed(self: *ClientState) void {
     self.container = null;
 }
 
+pub fn virtualContainerClosed(self: *ClientState, session_id: u64) void {
+    if (self.virtual_session == session_id) self.virtual_session = null;
+}
+
 pub fn reset(self: *ClientState, emitter: *Outbox) !void {
     const gpa = emitter.gpa;
     if (self.container) |container| try emitter.emit(.{ .container_close = .{ .container_id = container.id, .container_type = container.kind, .server_initiated_close = true } });
+    if (self.virtual_session) |session_id| try emitter.emit(.{ .virtual_container_close = .{ .session_id = session_id, .kind = .request, .cause = .server_requested } });
     for (self.entities.items) |id| try emitter.emit(.{ .remove_actor = .{ .target_actor_id = id } });
     if (self.players.items.len != 0) {
         const entries = try gpa.alloc(packets.player_list.PlayerListEntriesItem, self.players.items.len);
@@ -177,6 +185,7 @@ fn forget(self: *ClientState) void {
     self.objective_lengths.clearRetainingCapacity();
     self.effects = .empty;
     self.container = null;
+    self.virtual_session = null;
     self.fog = false;
     self.input_locked = false;
     self.raining = false;
@@ -279,6 +288,30 @@ test "a closed container is not closed again" {
     try observed(&state, .{ .container_open = .{ .container_id = 3, .container_type = 0, .position = .{ .x = 0, .y = 0, .z = 0 }, .target_actor_id = -1 } });
     state.containerClosed();
     var kinds: [8]protocol.PacketKind = undefined;
+    try std.testing.expectEqualSlices(protocol.PacketKind, &always_reset, try resetKinds(&state, &kinds));
+}
+
+test "a virtual container left open is closed with a server request, once" {
+    var state: ClientState = .{};
+    defer state.deinit(std.testing.allocator);
+    const slot: protocol.types.NetworkItemStackDescriptor = .{ .id = 0, .stack_size = 0, .aux_value = 0, .net_id_variant = null, .block_runtime_id = 0, .user_data_buffer = "" };
+    try observed(&state, .{ .virtual_container_open = .{ .container_id = 9, .session_id = 5, .title = "Shop", .slots = .init(&.{slot}) } });
+    var outbox: Outbox = .init(std.testing.allocator);
+    defer outbox.deinit();
+    try state.reset(&outbox);
+    var packets_out: [8][]const u8 = undefined;
+    const close = (try Current.decodeBorrowed(outbox.slices(0, &packets_out)[0], .{})).value.typed.virtual_container_close;
+    try std.testing.expectEqual(@as(u64, 5), close.session_id);
+    try std.testing.expectEqual(.request, close.kind);
+    try std.testing.expectEqual(.server_requested, close.cause);
+    var kinds: [8]protocol.PacketKind = undefined;
+    try std.testing.expectEqualSlices(protocol.PacketKind, &always_reset, try resetKinds(&state, &kinds));
+
+    try observed(&state, .{ .virtual_container_open = .{ .container_id = 9, .session_id = 6, .title = "Shop", .slots = .init(&.{slot}) } });
+    state.virtualContainerClosed(5);
+    try observed(&state, .{ .virtual_container_close = .{ .session_id = 6, .kind = .request, .cause = .server_requested } });
+    try std.testing.expectEqual(@as(?u64, 6), state.virtual_session);
+    try observed(&state, .{ .virtual_container_close = .{ .session_id = 6, .kind = .confirmed, .cause = .unknown } });
     try std.testing.expectEqualSlices(protocol.PacketKind, &always_reset, try resetKinds(&state, &kinds));
 }
 

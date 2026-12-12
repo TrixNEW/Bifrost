@@ -116,6 +116,7 @@ pub fn staleDuringSync(kind: ?protocol.PacketKind) bool {
         .block_pick_request,
         .block_actor_data,
         .container_close,
+        .virtual_container_close,
         .npc_request,
         .book_edit,
         .lectern_update,

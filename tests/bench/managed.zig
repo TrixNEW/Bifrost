@@ -200,6 +200,7 @@ pub const Backend = struct {
                     .client_throttle_enabled = false,
                     .client_throttle_threshold = 0,
                     .client_throttle_scalar = 0,
+                    .sctp_recovery_profile = .default,
                 } })});
                 try session.negotiateCompression(.deflate, 256);
             },

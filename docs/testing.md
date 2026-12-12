@@ -12,14 +12,17 @@
 CI runs format, the suite in Debug, ReleaseSafe and ReleaseFast on Linux and Windows, and three stress passes. The
 nightly job runs a 25-round soak and the benchmarks.
 
-The default suite uses players and backends built with bedwire and nethernet-zig. An opt-in test also uses
-two running Quark v6 backends and fixture-signed login tokens at Bifrost's public entry point.
+The default suite uses players and backends built with bedwire and nethernet-zig. Opt-in tests also use running
+Quark v6 backends, managed through Bifrost's public entry point with fixture-signed logins and in passthrough with
+self-signed ones.
 
 ## Quark integration
 
 Start two disposable Quark instances on reachable loopback addresses with separate data directories, identical
 resource packs, and `network.proxy-only = true`. Generate a disposable managed Bifrost key using the
-[setup guide](setup.md) and add the public key to both Quark allowlists.
+[setup guide](setup.md) and add the public key to both Quark allowlists. Copy
+[`tests/support/quark/BifrostInterop.php`](../tests/support/quark/BifrostInterop.php) into each instance's `plugins`
+folder: it empties the player's inventory on join and then opens a virtual container holding a diamond.
 
 ```sh
 zig build stress -Dtest-filter='Quark proxy-only' \
@@ -27,7 +30,17 @@ zig build stress -Dtest-filter='Quark proxy-only' \
   -Dquark-proxy-key=/path/to/disposable/bifrost-proxy.key
 ```
 
-The test checks direct admission, managed login, spawning, chunk-radius changes, a backend switch and reconnect.
+The test checks direct admission, managed login, spawning, chunk-radius changes, taking the diamond with an item
+stack request, six backend switches with a virtual container open each time, and reconnect. Each switch has the
+proxy close the old container and answer for it while the next backend opens its own under the same session ID.
+
+For passthrough, start a third instance with `proxy-only` and `xbox-auth` off and the same plugin. The test logs in
+with a self-signed token, as an offline client does, then checks the same container and stack request and a
+reconnect:
+
+```sh
+zig build stress -Dtest-filter='Quark passthrough' -Dquark-passthrough=127.0.0.1:19135
+```
 
 ## Real-client checks
 
@@ -49,6 +62,23 @@ These checks need a Bedrock 1.26.70 client signed in to Xbox and Microsoft's sig
 8. `kick <name>` and `stop` should show the reason on the client.
 9. Repeat 4 and 5 from behind a NAT (a phone on mobile data) and, for Docker or Pterodactyl, with
    `advertise_addresses` set and then with `udp_mux = true`.
+
+For 1.26.70, also check:
+
+10. With `BifrostInterop.php` on both backends, take the diamond into the hotbar, then `send` the player while the
+    container is open. It should close on the client, the next backend's container should open and accept moves,
+    and closing it by hand should work. Repeat five switches back and forth within a minute.
+11. Move, split, drop and craft items on each backend and after a switch; Quark's debug log should show no
+    `ItemStackRequest ... failed`.
+12. On a backend or pack that defines a recipe with a molang ingredient, the recipe should show in the recipe book
+    and craft. No capture has confirmed its `tags` encoding yet.
+13. Have a backend plugin send PlayerVideoCapture start and then stop; the client should follow both without a
+    disconnect. No capture has confirmed the twice-written action yet.
+14. Join with each `sctp_recovery_profile` (`default`, `balanced`, `fast`) under about 5% packet loss; the client
+    should stay connected.
+15. Play with a controller and a mouse together; `/lumos ml collect` should record `gamepad_and_mouse`.
+16. With `[session] mode = "passthrough"` and Quark's `proxy-only` off, join with Xbox sign-in on Quark.
+17. Load Bifrost-AccountGuard in managed mode and join with accounts below and above its minimum age.
 
 A failing join is easiest to read with `level = "trace"`, which adds NetherNet's signaling and ICE diagnostics:
 

@@ -535,6 +535,7 @@ test "minimal config uses defaults" {
     try std.testing.expectEqual(defaults.max_players, config.max_players);
     try std.testing.expectEqual(defaults.connect_timeout_ms, config.connect_timeout_ms);
     try std.testing.expect(!config.private_backend_ice);
+    try std.testing.expectEqual(.default, config.sctp_recovery_profile);
     try std.testing.expectEqualStrings(Config.default_motd, config.motd());
     try std.testing.expectEqual(@as(usize, 1), config.backends().len);
 }
@@ -581,6 +582,7 @@ test "full config reads every key" {
         \\advertise_addresses = ["203.0.113.7", "2001:db8::7"]
         \\udp_mux = true
         \\backend_ice = "private"
+        \\sctp_recovery_profile = "balanced"
         \\max_negotiations = 16
         \\max_negotiations_per_ip = 2
         \\max_joins_per_second = 40
@@ -608,6 +610,7 @@ test "full config reads every key" {
     try std.testing.expectEqualStrings("203.0.113.7", config.advertiseAddress(0));
     try std.testing.expect(config.udp_mux);
     try std.testing.expect(config.private_backend_ice);
+    try std.testing.expectEqual(.balanced, config.sctp_recovery_profile);
     try std.testing.expectEqual(@as(u32, 16), config.max_negotiations);
     try std.testing.expectEqual(@as(u32, 2), config.max_negotiations_per_ip);
     try std.testing.expectEqual(@as(u32, 2000), config.connect_timeout_ms);
@@ -738,6 +741,7 @@ test "invalid values name the offending key" {
     try expectInvalid("[server]\nworkers = 0\n" ++ backend, "server.workers: must be between 1 and 64");
     try expectInvalid("[limits]\nplugin_task_threads = 65\n" ++ backend, "limits.plugin_task_threads: must be between 1 and 64");
     try expectInvalid("[limits]\nhandshake_rate_per_ip = 1\n" ++ backend, "limits.handshake_rate_per_ip: unknown key");
+    try expectInvalid("[nethernet]\nsctp_recovery_profile = \"Fast\"\n" ++ backend, "nethernet.sctp_recovery_profile: expected default, balanced or fast");
     try expectInvalid("[server]\nmotd = \"MCPE;Bifrost;2193\"\n" ++ backend, "server.motd: is now just the server name, the RakNet \"MCPE;...\" form is gone");
     try expectInvalid("[nethernet]\nport_min = 50000\n" ++ backend, "nethernet.port_max: set port_min and port_max together, with port_min <= port_max");
     try expectInvalid("[nethernet]\nport_min = 50001\nport_max = 50000\n" ++ backend, "nethernet.port_max: set port_min and port_max together, with port_min <= port_max");

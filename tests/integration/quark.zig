@@ -35,9 +35,27 @@ test "Quark proxy-only backends support managed join, inventory, virtual contain
 
     try std.testing.expectError(error.Forbidden, fixtures.Player.connect(io, address_a));
 
+    try managedQuark(try managed.config(&.{ address_a, address_b }), proxy_key);
+}
+
+test "Quark Iris managed join, inventory, virtual containers, repeated transfers and reconnect" {
+    const path = @import("test_options").quark_iris_config orelse return error.SkipZigTest;
+    var diag: bifrost.Diagnostic = .{};
+    var config = bifrost.loadConfig(gpa, io, path, &diag) catch |err| {
+        std.debug.print("Iris configuration: {f}\n", .{diag});
+        return err;
+    };
+    if (config.backends().len != 2) return error.ExpectedTwoIrisBackends;
+    for (config.backends()) |*backend| if (backend.transport == .nethernet) return error.ExpectedIris;
+    config.bind = .{ .ip4 = .loopback(0) };
+    config.joinAll();
+    try managedQuark(config, try bifrost.loadProxyKey(io, config.proxyKeyFile().?));
+}
+
+fn managedQuark(input: bifrost.Config, proxy_key: bedwire.crypto.spki.Ecdsa.KeyPair) !void {
+    var config = input;
     var keys = try managed.keySet();
     defer keys.deinit();
-    var config = try managed.config(&.{ address_a, address_b });
     config.private_backend_ice = true;
     try config.setIceBind("127.0.0.1");
     config.transfer_phase_timeout_ms = 15_000;
@@ -46,7 +64,10 @@ test "Quark proxy-only backends support managed join, inventory, virtual contain
     try running.start(io, config, .{ .auth = .{ .verify = &keys }, .proxy_key = proxy_key });
     defer running.deinit();
 
-    const hops = 6;
+    if (running.proxy.scheduler.iris) |iris| {
+        for (0..config.backends().len) |index| _ = try iris.probe(index, 5000);
+    }
+    const hops = @as(usize, 6) * @max(1, @import("test_options").soak);
     {
         const player = try Player.connectWithLimits(io, running.address(), 2, bifrost.Managed.limits);
         defer player.destroy();
@@ -78,6 +99,139 @@ test "Quark proxy-only backends support managed join, inventory, virtual contain
     defer player.destroy();
     try join(player, .fixture_signed);
     try gameplay(player, 5);
+}
+
+test "Quark movement and attack latency with chunk traffic" {
+    const path = @import("test_options").quark_benchmark orelse return error.SkipZigTest;
+    var diag: bifrost.Diagnostic = .{};
+    var config = bifrost.loadConfig(gpa, io, path, &diag) catch |err| {
+        std.debug.print("Benchmark configuration: {f}\n", .{diag});
+        return err;
+    };
+    config.bind = .{ .ip4 = .loopback(0) };
+    config.joinAll();
+    config.private_backend_ice = true;
+    try config.setIceBind("127.0.0.1");
+    const key = try bifrost.loadProxyKey(io, config.proxyKeyFile() orelse return error.MissingQuarkProxyKey);
+    var keys = try managed.keySet();
+    defer keys.deinit();
+    var running: fixtures.Running = undefined;
+    var counting: @import("../support/FailOnce.zig") = .{ .child = gpa, .fail_at = std.math.maxInt(usize) };
+    try running.startWith(io, counting.allocator(), config, .{ .auth = .{ .verify = &keys }, .proxy_key = key });
+    defer running.deinit();
+    const baseline = counting.allocations();
+    const count = @import("test_options").quark_players;
+    if (count == 0 or count > 16) return error.InvalidPlayerCount;
+    var moves: [200 * 16]u64 = undefined;
+    var attacks: [moves.len]u64 = undefined;
+    var tasks: [16]std.Io.Future(anyerror!void) = undefined;
+    const begin = std.Io.Clock.awake.now(io);
+    var started: usize = 0;
+    defer for (tasks[0..started]) |*task| {
+        task.cancel(io) catch {};
+    };
+    for (tasks[0..count], 0..) |*task, i| {
+        task.* = try io.concurrent(measure, .{ running.address(), @as(u8, @intCast(i + 2)), moves[i * 200 ..][0..200], attacks[i * 200 ..][0..200] });
+        started += 1;
+    }
+    while (started != 0) {
+        started -= 1;
+        try tasks[started].await(io);
+    }
+    const size = @as(usize, count) * 200;
+    const stats = running.proxy.stats.snapshot();
+    std.debug.print("Proxy allocations {d}, bytes sent to players {d}, to backends {d}\n", .{ counting.allocations() - baseline, stats.bytes_to_player, stats.bytes_to_backend });
+    const elapsed = begin.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds();
+    std.debug.print("Quark {t}: {d} players, {d} pairs in {d} ms including joins\n", .{ config.backends()[0].transport, count, size, elapsed });
+    for ([_][]u64{ moves[0..size], attacks[0..size] }, [_][]const u8{ "move", "attack" }) |times, label| {
+        std.mem.sort(u64, times, {}, std.sort.asc(u64));
+        std.debug.print("{s} RTT us p50={d} p95={d} p99={d}\n", .{ label, times[size / 2 - 1] / 1000, times[size * 95 / 100 - 1] / 1000, times[size * 99 / 100 - 1] / 1000 });
+    }
+}
+
+fn measure(address: std.Io.net.IpAddress, seed: u8, moves: *[200]u64, attacks: *[200]u64) anyerror!void {
+    const player = try Player.connectWithLimits(io, address, seed, bifrost.Managed.limits);
+    defer player.destroy();
+    var name: [16]u8 = undefined;
+    var xuid: [16]u8 = undefined;
+    const spawn = try joinPosition(player, .fixture_signed, try std.fmt.bufPrint(&name, "Iris{d}", .{seed}), try std.fmt.bufPrint(&xuid, "25354000000000{d:0>2}", .{seed}));
+    const target = (try waitFor(player, .network_stack_latency)).creation_time;
+    if (target == 0 or target > std.math.maxInt(u32)) return error.ExpectedBenchmarkTarget;
+    var chunks: usize = 0;
+    var chunk_bytes: usize = 0;
+    const begin = std.Io.Clock.awake.now(io);
+    for (moves, attacks, 1..) |*move, *attack, tick| {
+        if (tick % 15 == 1) try requestRadius(player, if (tick % 30 == 1) 3 else 8);
+        const yaw: u64 = if (tick % 2 == 1) 6 else 354;
+        const angle: f32 = @floatFromInt(yaw);
+        var pos = spawn;
+        pos.x += if (tick % 2 == 1) @as(f32, 0.05) else -0.05;
+        var buffers: [2][256]u8 = undefined;
+        const input = try sample.typedPacket(&buffers[0], .{ .player_auth_input = .{
+            .player_rotation = .{ .x = 0, .y = angle },
+            .position = pos,
+            .move_vector = .{ .x = 0, .y = 0 },
+            .player_head_rotation = angle,
+            .input_data = .init(&.{.verticalcollision}),
+            .input_mode = .mouse,
+            .play_mode = .normal,
+            .new_interaction_model = .crosshair,
+            .interact_rotation = .{ .x = 0, .y = angle },
+            .client_tick = tick,
+            .pos_delta = .{ .x = if (tick % 2 == 1) 0.1 else -0.1, .y = 0, .z = 0 },
+            .item_use_transaction = null,
+            .item_stack_request = null,
+            .player_block_actions = null,
+            .vehicle_rotation = null,
+            .client_predicted_vehicle = null,
+            .analog_move_vector = .{ .x = 0, .y = 0 },
+            .camera_orientation = .{ .x = 0, .y = 0, .z = 1 },
+            .raw_move_vector = .{ .x = 0, .y = 0 },
+        } });
+        const hit = try sample.typedPacket(&buffers[1], .{ .inventory_transaction = .{
+            .legacy_request_id = 0,
+            .legacy_set_item_slots = null,
+            .transaction = .{ .item_use_on_actor_inventory_transaction = .{
+                .actions = .empty,
+                .runtime_id = target,
+                .action_type = .attack,
+                .slot = 0,
+                .hand = .mainhand,
+                .item = .{ .id = 0, .stack_size = 0, .aux_value = 0, .net_id_variant = null, .block_runtime_id = 0, .user_data_buffer = "" },
+                .from_position = pos,
+                .hit_position = .{ .x = 0, .y = 1, .z = 0 },
+            } },
+        } });
+        const start = std.Io.Clock.awake.now(io);
+        try player.send(&.{ input, hit });
+        move.* = 0;
+        attack.* = 0;
+        while (move.* == 0 or attack.* == 0) {
+            var packets = try player.receive();
+            defer packets.deinit();
+            const elapsed: u64 = @intCast(start.durationTo(std.Io.Clock.awake.now(io)).nanoseconds);
+            if (elapsed > 5 * std.time.ns_per_s) return error.BenchmarkTimedOut;
+            while (packets.next()) |packet| switch (protocol.registry.packetKind(packet.id) orelse continue) {
+                .disconnect => return error.QuarkDisconnected,
+                .level_chunk => {
+                    chunks += 1;
+                    chunk_bytes += packet.bytes.len;
+                },
+                .network_stack_latency => {
+                    const marker = (try protocol.typed.decode(packet.bytes, .{})).packet.network_stack_latency;
+                    if (marker.is_from_server) continue;
+                    switch (marker.creation_time -| yaw) {
+                        0x100000000 => move.* = elapsed,
+                        0x200000000 => attack.* = elapsed,
+                        else => return error.UnexpectedBenchmarkMarker,
+                    }
+                },
+                else => {},
+            };
+        }
+    }
+    if (chunks == 0) return error.NoChunkTraffic;
+    std.debug.print("Player {d}: {d} samples in {d} ms, {d} chunks ({d} decoded bytes)\n", .{ seed, moves.len, begin.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds(), chunks, chunk_bytes });
 }
 
 test "Quark passthrough backend supports join, inventory, virtual containers and reconnect" {
@@ -178,9 +332,13 @@ fn takeFromVirtual(player: *Player, open: protocol.packets.virtual_container_ope
 const Login = enum { fixture_signed, self_signed };
 
 fn join(player: *Player, login: Login) !void {
+    _ = try joinPosition(player, login, "Steve", "2535400000000001");
+}
+
+fn joinPosition(player: *Player, login: Login, name: []const u8, xuid: []const u8) !protocol.Vec3f {
     try player.settings(@intCast(protocol.protocol_version));
     const request = switch (login) {
-        .fixture_signed => try sample.requestWithClientData(gpa, player.key, player.key, "Steve", "2535400000000001", std.Io.Clock.real.now(io).toSeconds(), client_data),
+        .fixture_signed => try sample.requestWithClientData(gpa, player.key, player.key, name, xuid, std.Io.Clock.real.now(io).toSeconds(), client_data),
         .self_signed => try selfSignedRequest(player.key),
     };
     defer gpa.free(request);
@@ -201,6 +359,7 @@ fn join(player: *Player, login: Login) !void {
     while ((try waitFor(player, .play_status)).status != .playerspawn) {}
     try player.send(&.{try sample.typedPacket(&buffer, .{ .set_local_player_as_initialised = .{ .player_id = player.runtime_id } })});
     try player.session.advance(.in_game);
+    return start.position;
 }
 
 fn gameplay(player: *Player, radius: i32) !void {

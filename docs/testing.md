@@ -34,6 +34,40 @@ The test checks direct admission, managed login, spawning, chunk-radius changes,
 stack request, six backend switches with a virtual container open each time, and reconnect. Each switch has the
 proxy close the old container and answer for it while the next backend opens its own under the same session ID.
 
+For Iris, configure two **disposable** Linux Quark servers with the same plugin and a managed
+Bifrost configuration containing exactly two Iris backends. Use absolute paths for keys and sockets.
+The test uses fixture Xbox keys and the proxy signing key from the configuration. It exercises the same
+join, inventory, transfer and reconnect sequence. Run it separately with Unix and mTLS settings.
+Add `-Dsoak=10` for 60 consecutive handoffs before reconnecting.
+
+```sh
+zig build stress -Dtest-filter='Quark Iris' -Dquark-iris-config=/path/to/test/bifrost.toml
+```
+
+### Movement and combat latency
+
+Start disposable Quark backends with the interop plugin and `BIFROST_BENCHMARK=1`.
+Use a flat world with no spawn protection or movement plugins. Reuse the same world,
+worker count, proxy key, player count and build mode for each transport. Point the test at
+one managed configuration per run. A fixture client connects over NetherNet for every mode.
+
+```sh
+zig build stress -Doptimize=ReleaseFast -Dtest-filter='Quark movement' \
+  -Dquark-benchmark=/path/to/test/bifrost.toml -Dquark-players=8
+```
+
+Each of 1 to 16 players sends 200 ordered PlayerAuthInput and attack pairs, changing the
+requested radius during play. The fixture places a dummy two blocks ahead and cancels its
+damage. Quark sends markers from PlayerMoveEvent and EntityDamageByEntityEvent. The
+client waits for both before sending the next pair. Percentiles cover send to returned marker
+including client transport, proxy processing, server scheduling and the return trip.
+The elapsed total includes joining. Allocation counts cover the proxy fixture's Zig allocator
+after startup, excluding PHP and native library allocations. For CPU time and peak RSS, run the
+compiled test binary under `/usr/bin/time -v` with the same build mode and player count for each
+transport. These process figures include the synthetic clients and exclude the Quark processes.
+Movement events can wait for a server tick. This test
+does not measure sustained capacity, determine whether a hit should count, or exercise Lumos.
+
 For passthrough, start a third instance with `proxy-only` and `xbox-auth` off and the same plugin. The test logs in
 with a self-signed token, as an offline client does, then checks the same container and stack request and a
 reconnect:

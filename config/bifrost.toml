@@ -131,11 +131,19 @@ file_level = "info"
 file_max_mb = 16
 
 [[backend]]
-# Defaults to the address. Backends speak NetherNet too, this is their HTTP signaling address
+# Name defaults to the address. With iris_unix the address is still used for routing.
 name = "lobby"
 # IPv4, bracketed IPv6 or a hostname, e.g. "[::1]:19133" or "factions.tunnel:19133"
 address = "127.0.0.1:19133"
-# The backend's base64 DER P-384 public key, used to verify its WebRTC identity.
+# "nethernet" (default), "iris_unix" or "iris_tls". Iris requires Linux and managed sessions.
+transport = "nethernet"
+# The backend's base64 DER P-384 public key. Required with either Iris transport.
+# See docs/setup.md for socket permissions, certificates and identity pins.
+# iris_path = "/run/quark/lobby.sock"  # iris_unix only
+# iris_ca = "private-ca.pem"           # iris_tls only, along with the following three
+# iris_cert = "proxy.pem"
+# iris_key = "proxy-key.pem"
+# iris_pin = "<64 hex digits of the server certificate's SHA-256 SPKI>"
 # identity_key = "MHYwEAYHKoZIzj0CAQYFK4EEACIDYgAE..."
 # Players this proxy sends there at once, 0 for no limit
 max_players = 0

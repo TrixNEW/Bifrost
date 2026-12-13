@@ -341,7 +341,21 @@ pub fn addBackendAddress(self: *Config, name: ?[]const u8, address: Backend.Addr
     self.backend_count += 1;
 }
 
-pub fn validate(self: *const Config) error{ NoBackends, InvalidLimit, MissingKeysFile }!void {
+pub fn usesIris(self: *const Config) bool {
+    for (self.backends()) |*backend| if (backend.transport != .nethernet) return true;
+    return false;
+}
+
+pub fn validate(self: *const Config) error{ NoBackends, InvalidLimit, MissingKeysFile, InvalidTransport }!void {
+    if (self.usesIris()) for (self.backends()) |*backend| {
+        if (backend.identity_key == null) return error.InvalidTransport;
+        if (backend.transport == .nethernet) continue;
+        if (@import("builtin").os.tag != .linux or self.session_mode != .managed or self.auth != .verify)
+            return error.InvalidTransport;
+        if (backend.transport == .iris_unix) {
+            if (!std.mem.startsWith(u8, backend.irisPath(), "/") or backend.irisPath().len > 107) return error.InvalidTransport;
+        } else if (backend.address != .ip or backend.irisCa().len == 0 or backend.irisCert().len == 0 or backend.irisKey().len == 0) return error.InvalidTransport;
+    };
     if (self.backend_count == 0) return error.NoBackends;
     if (self.auth == .verify and self.keys_file_len == 0) return error.MissingKeysFile;
     if (self.workers == 0 or self.workers > max_workers) return error.InvalidLimit;

@@ -89,12 +89,44 @@ pub const Address = union(enum) {
     }
 };
 
+pub const Transport = enum { nethernet, iris_unix, iris_tls };
+
+pub const max_iris_paths = 384;
+
 address: Address,
 name_len: u8,
 name_storage: [max_name_len]u8,
 max_players: u32 = 0,
 draining: bool = false,
 identity_key: ?nethernet.sdp_identity.Key = null,
+transport: Transport = .nethernet,
+iris_pin: [32]u8 = @splat(0),
+iris_paths: [max_iris_paths]u8 = undefined,
+iris_ends: [3]u16 = @splat(0),
+
+pub fn setIrisPaths(self: *Backend, paths: [3][]const u8) error{InvalidPath}!void {
+    var offset: usize = 0;
+    for (paths, &self.iris_ends) |path, *end| {
+        if (path.len > self.iris_paths.len - offset or std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidPath;
+        @memcpy(self.iris_paths[offset..][0..path.len], path);
+        offset += path.len;
+        end.* = @intCast(offset);
+    }
+}
+
+pub fn irisPath(self: *const Backend) []const u8 {
+    return self.iris_paths[0..self.iris_ends[0]];
+}
+
+pub const irisCa = irisPath;
+
+pub fn irisCert(self: *const Backend) []const u8 {
+    return self.iris_paths[self.iris_ends[0]..self.iris_ends[1]];
+}
+
+pub fn irisKey(self: *const Backend) []const u8 {
+    return self.iris_paths[self.iris_ends[1]..self.iris_ends[2]];
+}
 
 pub const InitError = error{ InvalidPort, InvalidName };
 

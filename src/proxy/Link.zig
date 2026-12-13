@@ -232,7 +232,15 @@ pub fn connect(self: *Link) !void {
         self.occupied = id;
         self.dial_started_ns = clock.ns(self.env.io);
         const backend = self.env.router.get(id);
-        self.dial.start(self.env.io, self.env.hostname_dials, self.env.transport, backend, Scheduler.linkNotify(self)) catch |err| {
+        self.dial.start(self.env.io, self.env.hostname_dials, self.env.transport, id, backend, Scheduler.linkNotify(self)) catch |err| {
+            if (backend.transport != .nethernet) {
+                self.env.stats.bump(.backend_failures, 1);
+                self.env.router.dialFailed(self.env.io, id);
+                self.vacate();
+                self.tried.add(id);
+                skip.add(id);
+                continue;
+            }
             if (err != error.TooManyHostnameDials) return err;
             self.vacate();
             skip.add(id);
@@ -336,12 +344,16 @@ pub fn networkStats(self: *Link, target: abi.PacketTarget, out: *abi.NetworkStat
             if (self.backend == null) return .too_late;
             const backend = &self.backend.?;
             if (!backend.open()) return .too_late;
-            if (self.network_backend != backend.connection) {
-                self.network_backend = backend.connection;
+            if (backend.connection == .iris) {
+                out.* = Network.snapshot(backend, now_ms);
+                return .ok;
+            }
+            if (self.network_backend != backend.connection.nethernet) {
+                self.network_backend = backend.connection.nethernet;
                 self.network_rates = .{};
             }
             out.* = Network.snapshot(backend, now_ms);
-            self.network_rates.sample(.of(backend.connection), out);
+            self.network_rates.sample(.of(backend.connection.nethernet), out);
         },
         else => return .invalid_argument,
     }
@@ -641,7 +653,7 @@ fn pause(self: *Link) void {
 
 // SCTP takes whole messages from the send queue, so on a slow link only the unacknowledged count shows each ack
 fn outstanding(session: *Peer) usize {
-    return session.buffered() +| session.connection.unackedAmount();
+    return session.buffered() +| session.connection.nethernet.unackedAmount();
 }
 
 fn stalled(self: *Link) bool {
@@ -664,6 +676,7 @@ pub fn playerBacklogged(self: *Link) bool {
 }
 
 pub fn checkDeadlines(self: *Link, now_ms: u64) void {
+    if (self.dial.iris != null or (self.transfer != null and self.transfer.?.dial.iris != null)) self.env.scheduler.schedule(self);
     if (self.backend) |backend| if (backend.closing_since_ms != null) self.env.scheduler.schedule(self);
     if (self.session == null) return;
     const session = &self.session.?;
@@ -687,7 +700,7 @@ pub fn checkDeadlines(self: *Link, now_ms: u64) void {
                 self.backlog_outstanding = left;
             } else {
                 self.env.stats.bump(.slow_players, 1);
-                log.info("{f} didn't drain {d} queued bytes to half in {f}: {d} delivered meanwhile, {d} unacknowledged", .{ self.who(), session.buffered(), Log.elapsed(now_ms -| since), delivered, session.connection.unackedAmount() });
+                log.info("{f} didn't drain {d} queued bytes to half in {f}: {d} delivered meanwhile, {d} unacknowledged", .{ self.who(), session.buffered(), Log.elapsed(now_ms -| since), delivered, session.connection.nethernet.unackedAmount() });
                 self.ending("connection too slow to keep up", null);
                 _ = self.disconnect("Connection too slow");
                 return;
@@ -804,7 +817,7 @@ fn adopt(self: *Link, result: Dial.Result) void {
         return;
     };
     backend_log.debug("{f} connected to {s} in {f}", .{ self.who(), backend.name(), took });
-    self.backend = .init(connection);
+    self.backend = connection;
     self.backend.?.watch(Scheduler.linkNotify(self));
     self.network_rates = .{};
     self.env.stats.bump(.backends_connected, 1);

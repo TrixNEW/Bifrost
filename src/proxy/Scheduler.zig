@@ -5,8 +5,25 @@ const Notify = @import("../net/Notify.zig");
 const Scheduler = @This();
 
 io: std.Io,
+iris: ?*@import("../net/Iris.zig") = null,
 wake: std.Io.Event = .unset,
 ready: std.atomic.Value(?*Link) = .init(null),
+
+pub fn signal(self: *Scheduler) void {
+    if (self.iris) |iris| iris.wake() else self.wake.set(self.io);
+}
+
+pub fn wait(self: *Scheduler, timeout_ms: u64) error{Canceled}!void {
+    if (self.iris) |iris| {
+        iris.poll(timeout_ms);
+        return std.Io.checkCancel(self.io);
+    }
+    self.wake.waitTimeout(self.io, .{ .duration = .{ .raw = .fromMilliseconds(@intCast(timeout_ms)), .clock = .awake } }) catch |err| switch (err) {
+        error.Timeout => {},
+        error.Canceled => return error.Canceled,
+    };
+    self.wake.reset();
+}
 
 pub fn schedule(self: *Scheduler, link: *Link) void {
     _ = self.push(link);
@@ -41,12 +58,12 @@ pub fn linkNotify(link: *Link) Notify {
 
 fn wakeOnly(context: *anyopaque) void {
     const self: *Scheduler = @ptrCast(@alignCast(context));
-    self.wake.set(self.io);
+    self.signal();
 }
 
 // Whoever queues the link wakes the worker, so a burst costs one wake
 fn notifyLink(context: *anyopaque) void {
     const link: *Link = @ptrCast(@alignCast(context));
     const self = link.env.scheduler;
-    if (self.push(link)) self.wake.set(self.io);
+    if (self.push(link)) self.signal();
 }

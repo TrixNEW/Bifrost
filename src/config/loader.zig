@@ -97,6 +97,12 @@ pub fn parse(gpa: std.mem.Allocator, source: []const u8, diag: *Diagnostic) Erro
         if (config.proxyKeyFile() == null)
             return fail(diag, .{ .section = "session", .name = "proxy_key_file" }, "is required when mode = \"managed\"", .{});
     }
+    if (config.usesIris()) for (config.backends(), 0..) |*backend, i| {
+        if (backend.transport != .nethernet and config.session_mode != .managed)
+            return fail(diag, .{ .section = "backend", .index = i, .name = "transport" }, "Iris requires managed sessions", .{});
+        if (backend.identity_key == null)
+            return fail(diag, .{ .section = "backend", .index = i, .name = "identity_key" }, "all backends must be pinned when using Iris", .{});
+    };
     return config;
 }
 
@@ -451,6 +457,12 @@ fn readBackend(config: *Config, section: *const toml.Table, index: usize, diag: 
     var max_players: u32 = 0;
     var draining = false;
     var identity_key: @FieldType(Backend, "identity_key") = null;
+    var transport: Backend.Transport = .nethernet;
+    var path: ?[]const u8 = null;
+    var ca: ?[]const u8 = null;
+    var cert: ?[]const u8 = null;
+    var private_key: ?[]const u8 = null;
+    var pin: ?[32]u8 = null;
     var it = section.iterator();
     while (it.next()) |entry| {
         const key: Key = .{ .section = "backend", .index = index, .name = entry.key_ptr.* };
@@ -463,6 +475,22 @@ fn readBackend(config: *Config, section: *const toml.Table, index: usize, diag: 
             };
         } else if (eql(key.name.?, "name")) {
             name = try string(diag, key, value);
+        } else if (eql(key.name.?, "transport")) {
+            transport = std.meta.stringToEnum(Backend.Transport, try string(diag, key, value)) orelse
+                return fail(diag, key, "expected nethernet, iris_unix or iris_tls", .{});
+        } else if (eql(key.name.?, "iris_path")) {
+            path = try string(diag, key, value);
+        } else if (eql(key.name.?, "iris_ca")) {
+            ca = try string(diag, key, value);
+        } else if (eql(key.name.?, "iris_cert")) {
+            cert = try string(diag, key, value);
+        } else if (eql(key.name.?, "iris_key")) {
+            private_key = try string(diag, key, value);
+        } else if (eql(key.name.?, "iris_pin")) {
+            const hex = try string(diag, key, value);
+            if (hex.len != 64) return fail(diag, key, "expected a 64-digit SHA-256 hex SPKI pin", .{});
+            pin = @splat(0);
+            _ = std.fmt.hexToBytes(&pin.?, hex) catch return fail(diag, key, "invalid hex", .{});
         } else if (eql(key.name.?, "identity_key")) {
             identity_key = bedwire.crypto.spki.fromBase64(try string(diag, key, value)) catch
                 return fail(diag, key, "expected a base64 DER P-384 public key", .{});
@@ -486,6 +514,26 @@ fn readBackend(config: *Config, section: *const toml.Table, index: usize, diag: 
     added.max_players = max_players;
     added.draining = draining;
     added.identity_key = identity_key;
+    added.transport = transport;
+    const mode: Key = .{ .section = "backend", .index = index, .name = "transport" };
+    if (transport != .iris_unix and path != null) return fail(diag, mode, "iris_path requires iris_unix", .{});
+    if (transport != .iris_tls and (ca != null or cert != null or private_key != null or pin != null))
+        return fail(diag, mode, "Iris TLS options require iris_tls", .{});
+    if (transport == .nethernet) return;
+    if (@import("builtin").os.tag != .linux) return fail(diag, mode, "Iris requires Linux", .{});
+    if (identity_key == null) return fail(diag, mode, "Iris requires identity_key", .{});
+    if (transport == .iris_unix) {
+        if (path == null or !std.mem.startsWith(u8, path.?, "/") or path.?.len > 107)
+            return fail(diag, mode, "expected an absolute iris_path of at most 107 bytes", .{});
+        added.setIrisPaths(.{ path.?, "", "" }) catch return fail(diag, mode, "invalid socket path", .{});
+    } else {
+        if (added.address != .ip) return fail(diag, key, "iris_tls requires a numeric IP address", .{});
+        if (pin == null or ca == null or cert == null or private_key == null or ca.?.len == 0 or cert.?.len == 0 or private_key.?.len == 0)
+            return fail(diag, mode, "iris_tls requires iris_ca, iris_cert, iris_key and iris_pin", .{});
+        added.iris_pin = pin.?;
+        added.setIrisPaths(.{ ca.?, cert.?, private_key.? }) catch
+            return fail(diag, mode, "invalid Iris PEM paths (maximum {d} bytes combined)", .{Backend.max_iris_paths});
+    }
 }
 
 fn table(diag: *Diagnostic, key: Key, value: toml.Value) Error!*const toml.Table {
@@ -681,6 +729,43 @@ test "backend identity keys load as P-384 pins" {
     var diag: Diagnostic = .{};
     const config = try parse(gpa, source, &diag);
     try std.testing.expectEqual(pair.public_key.toCompressedSec1(), config.backends()[0].identity_key.?.toCompressedSec1());
+}
+
+test "Iris requires managed sessions, backend identity and matching transport options" {
+    const backend = "[[backend]]\naddress = \"127.0.0.1:1\"\n";
+    try expectInvalid(backend ++ "transport = \"iris\"\n", "backend[0].transport: expected nethernet, iris_unix or iris_tls");
+    try expectInvalid(backend ++ "iris_path = \"/tmp/test.sock\"\n", "backend[0].transport: iris_path requires iris_unix");
+    try expectInvalid(backend ++ "iris_ca = \"ca.pem\"\n", "backend[0].transport: Iris TLS options require iris_tls");
+    const unix = backend ++ "transport = \"iris_unix\"\niris_path = \"/run/quark.sock\"\n";
+    if (@import("builtin").os.tag != .linux) {
+        try expectInvalid(unix, "backend[0].transport: Iris requires Linux");
+        return;
+    }
+    try expectInvalid(unix, "backend[0].transport: Iris requires identity_key");
+    const pair = try bedwire.crypto.spki.Ecdsa.KeyPair.generateDeterministic(@splat(1));
+    const key = bedwire.auth.login.encodedPublicKey(pair.public_key);
+    const gpa = std.testing.allocator;
+    const managed = "[auth]\nmode = \"verify\"\nkeys_file = \"keys.json\"\n[session]\nmode = \"managed\"\nproxy_key_file = \"proxy.key\"\n";
+    const source = try std.fmt.allocPrint(gpa, managed ++ unix ++ "identity_key = \"{s}\"\n", .{&key});
+    defer gpa.free(source);
+    const mixed = try std.mem.concat(gpa, u8, &.{ source, "[[backend]]\naddress = \"127.0.0.1:19135\"\n" });
+    defer gpa.free(mixed);
+    try expectInvalid(mixed, "backend[1].identity_key: all backends must be pinned when using Iris");
+    try expectInvalid(source[managed.len..], "backend[0].transport: Iris requires managed sessions");
+    var diag: Diagnostic = .{};
+    const config = try parse(gpa, source, &diag);
+    try config.validate();
+    try std.testing.expectEqualStrings("/run/quark.sock", config.backends()[0].irisPath());
+    const tls = try std.fmt.allocPrint(gpa, managed ++ backend ++ "identity_key = \"{s}\"\ntransport = \"iris_tls\"\niris_ca = \"ca.pem\"\niris_cert = \"proxy.pem\"\niris_key = \"proxy.key\"\niris_pin = \"{s}\"\n", .{ &key, &@as([64]u8, @splat('a')) });
+    defer gpa.free(tls);
+    try expectInvalid(tls[0..std.mem.indexOf(u8, tls, "iris_pin").?], "backend[0].transport: iris_tls requires iris_ca, iris_cert, iris_key and iris_pin");
+    const secure = try parse(gpa, tls, &diag);
+    try secure.validate();
+    const first = &secure.backends()[0];
+    try std.testing.expectEqualStrings("ca.pem", first.irisCa());
+    try std.testing.expectEqualStrings("proxy.pem", first.irisCert());
+    try std.testing.expectEqualStrings("proxy.key", first.irisKey());
+    try std.testing.expectEqual(@as([32]u8, @splat(0xaa)), first.iris_pin);
 }
 
 test "syntax errors report a position" {

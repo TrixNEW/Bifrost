@@ -4,13 +4,13 @@ const abi = @import("abi.zig");
 
 // libdatachannel's C API has no SCTP round trip or loss counters, so only queues and rates are reported
 pub fn snapshot(peer: *Peer, now_ms: u64) abi.NetworkStats {
-    const stats = peer.connection.callbackStats();
+    const native = peer.connection == .nethernet;
     return .{
-        .mtu = 1200,
+        .mtu = if (native) 1200 else 0,
         .available = abi.NetworkMetric.queues,
         .sampled_at_ms = now_ms,
         .queued_bytes = peer.buffered(),
-        .queued_packets_high_water = stats.queue_high_water_entries,
+        .queued_packets_high_water = if (native) peer.connection.nethernet.callbackStats().queue_high_water_entries else 0,
     };
 }
 

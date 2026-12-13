@@ -138,6 +138,8 @@ pub fn create(gpa: std.mem.Allocator, io: std.Io, config: Config, options: Optio
     if (options.admission == null) self.own_admission.evictor = .{ .context = self, .evict = evictLocal };
     self.hostname_dials = .{ .gpa = gpa, .active = &self.admission.hostname_dials, .limit = self.admission.limit };
     self.budget = options.budget orelse &self.own_budget;
+    self.scheduler.iris = try @import("../net/Iris.zig").create(gpa, io, &self.config, self.budget, if (self.managed) |*shared| &shared.key else null);
+    self.hostname_dials.iris = self.scheduler.iris;
     if (self.managed) |*shared| {
         shared.budget = self.budget;
         shared.logins = &self.logins;
@@ -213,6 +215,7 @@ pub fn admissionOptions(config: Config) Admission.Options {
 
 pub fn destroy(self: *Proxy) void {
     self.closeAll();
+    if (self.scheduler.iris) |iris| iris.destroy();
     self.links.deinit(self.gpa);
     if (self.managed) |*shared| shared.deinit(self.gpa);
     self.own_admission.deinit();
@@ -231,7 +234,7 @@ pub fn adopt(self: *Proxy, connection: *NetherNet.Connection) error{ Busy, Cance
         self.inbox_len += 1;
         _ = self.players.fetchAdd(1, .monotonic);
     }
-    self.scheduler.wake.set(self.io);
+    self.scheduler.signal();
 }
 
 /// Any thread. Ends a link whose verified account just logged in again.
@@ -244,7 +247,7 @@ pub fn evict(self: *Proxy, link: u64) void {
         self.evictions[self.evictions_len] = link;
         self.evictions_len += 1;
     }
-    self.scheduler.wake.set(self.io);
+    self.scheduler.signal();
 }
 
 fn evictLocal(context: *anyopaque, owner: Admission.Owner) void {
@@ -262,7 +265,7 @@ pub fn requestTransfer(self: *Proxy, player: u64, target: Backend.Id) error{ Mai
         self.mailbox[self.mailbox_len] = .{ .player = player, .target = target };
         self.mailbox_len += 1;
     }
-    self.scheduler.wake.set(self.io);
+    self.scheduler.signal();
 }
 
 /// Any thread. False when the worker is stopping, so it won't answer.
@@ -273,7 +276,7 @@ pub fn ask(self: *Proxy, request: Console.Request) bool {
         if (self.stop_requested.load(.acquire) or self.console_request != null) return false;
         self.console_request = request;
     }
-    self.scheduler.wake.set(self.io);
+    self.scheduler.signal();
     return true;
 }
 
@@ -421,7 +424,7 @@ fn rejectTransfer(self: *Proxy, request: TransferRequest, err: anyerror) void {
 
 pub fn stop(self: *Proxy) void {
     self.stop_requested.store(true, .release);
-    self.scheduler.wake.set(self.io);
+    self.scheduler.signal();
 }
 
 pub fn run(self: *Proxy) void {
@@ -443,24 +446,15 @@ fn drain(self: *Proxy) void {
     while (self.links.count() != 0) {
         const now_ms = clock.ms(self.io);
         if (now_ms >= deadline_ms) return;
-        self.scheduler.wake.waitTimeout(self.io, .{ .duration = .{ .raw = .fromMilliseconds(@min(deadline_ms - now_ms, 100)), .clock = .awake } }) catch |err| switch (err) {
-            error.Timeout => {},
-            error.Canceled => return,
-        };
-        self.scheduler.wake.reset();
+        self.scheduler.wait(@min(deadline_ms - now_ms, 100)) catch return;
         for (self.links.values()) |link| self.scheduler.schedule(link);
         self.serviceReady() catch return;
-        if (self.scheduler.hasReady()) self.scheduler.wake.set(self.io);
+        if (self.scheduler.hasReady()) self.scheduler.signal();
     }
 }
 
 fn turn(self: *Proxy) void {
-    self.scheduler.wake.waitTimeout(self.io, .{ .duration = .{ .raw = .fromMilliseconds(sweep_interval_ms), .clock = .awake } }) catch |err| switch (err) {
-        error.Timeout => {},
-        error.Canceled => return self.stop(),
-    };
-    // Reset before checking, or we could miss a wake
-    self.scheduler.wake.reset();
+    self.scheduler.wait(sweep_interval_ms) catch return self.stop();
     if (self.stop_requested.load(.acquire)) return;
     const busy_since = clock.ns(self.io);
     defer {
@@ -493,7 +487,7 @@ fn turn(self: *Proxy) void {
         self.stats.set(.links_active, self.links.count());
     }
     self.serviceReady() catch return self.stop();
-    if (self.scheduler.hasReady()) self.scheduler.wake.set(self.io);
+    if (self.scheduler.hasReady()) self.scheduler.signal();
 }
 
 fn serviceReady(self: *Proxy) error{Canceled}!void {

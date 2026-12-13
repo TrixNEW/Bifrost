@@ -4,7 +4,7 @@ The recommended setup is **managed mode with auth on**. Bifrost checks each play
 Quark on their behalf with a key Quark trusts. Quark gets the player's name, UUID, XUID, skin and real IP.
 
 ```
-player ──NetherNet──> Bifrost (public, verifies Xbox) ──NetherNet──> Quark (private, trusts Bifrost's key)
+player ──NetherNet──> Bifrost (public, verifies Xbox) ──Iris or NetherNet──> Quark (private, trusts Bifrost's key)
 ```
 
 ## 1. Bifrost
@@ -83,9 +83,54 @@ Copy the result to `identity_key` in that backend's `[[backend]]` table. Bifrost
 its WebRTC certificate fingerprint with the pinned key before sending the player's login. Keep the backend
 identity file across restarts. Rotate the pin when you replace the key.
 
+### Iris backends on Linux
+
+Keep the managed session, Xbox verification and proxy allowlist settings above. Install Quark's
+optional ext-iris extension, select `name = "iris"` in `[transport]` and set `key-file` under
+`[transport.iris]` to a private P-384 PEM file. Export the backend signing key's public part with
+`openssl pkey -in quark.pem -pubout -outform DER | openssl base64 -A`. Both peers prove possession
+of their signing keys using fresh challenges before Bifrost sends a login.
+
+For same-host deployments, run both processes under the same dedicated Unix account and create a
+private directory with mode 0700. In Quark's `[transport.iris]` set `mode = "unix"` and
+`socket = "/run/quark/lobby.sock"`. Give each socket a unique routing address for Transfer packets.
+
+```toml
+[[backend]]
+name = "lobby"
+address = "127.0.0.1:19133"
+transport = "iris_unix"
+iris_path = "/run/quark/lobby.sock"
+identity_key = "<Quark signing key in base64 DER>"
+```
+
+For remote backends use Quark's `mode = "tls"`. Restrict the private game port to Bifrost.
+Install CA-signed server and client certificates, set Quark's `ca-file`, `cert-file`, `tls-key-file`
+and `proxy-spki`, and pin the opposite certificate on each side. Compute each pin with
+`openssl x509 -in peer.pem -pubkey -noout | openssl pkey -pubin -outform DER | openssl dgst -sha256 -r`
+and copy the first 64 hex characters. TLS pins are separate from the login signing keys.
+
+```toml
+[[backend]]
+name = "remote"
+address = "10.0.0.2:19133"
+transport = "iris_tls"
+identity_key = "<Quark signing key in base64 DER>"
+iris_ca = "private-ca.pem"
+iris_cert = "proxy.pem"
+iris_key = "proxy-key.pem"
+iris_pin = "<Quark TLS SPKI SHA-256 hex>"
+```
+
+Bifrost resolves PEM paths against its working directory with a 384-byte combined limit per backend.
+Unix socket paths must be absolute and at most 107 bytes. Iris failures never retry the same endpoint
+over NetherNet. Mixed configurations require an `identity_key` for every backend, including NetherNet fallbacks. Drain sessions before rotating keys.
+Iris closes TLS sessions at the traffic-key limit and does not support TLS KeyUpdate. Reconnect with
+a fresh login and never replay unacknowledged messages from a previous connection.
+
 ## 3. Lock it down
 
-- **Firewall Quark.** Restrict both its signaling TCP port and its ICE UDP range to Bifrost on the private
+- **Firewall Quark.** For NetherNet, restrict both its signaling TCP port and its ICE UDP range to Bifrost on the private
   interface. Proxy-only admission runs after native signaling and WebRTC setup, so filtering also protects
   backend connection capacity and keeps its status endpoint private.
 - **Guard `bifrost-proxy.key`.** Whoever has it can join Quark as any player. Bifrost creates it with mode 0600
@@ -162,7 +207,7 @@ for passthrough or standalone Quark. Apply the same network isolation for a pass
 
 ## What the trust covers
 
-- Quark honours a Bifrost-signed login only on a NetherNet connection that proves it holds a trusted key. A
+- Quark honours a Bifrost-signed login only on a NetherNet or Iris connection that proves it holds a trusted key. A
   captured login can't be replayed from anywhere else, and never over RakNet.
 - Bifrost signs logins for 60 seconds at most, so a stolen one goes stale quickly.
 - A trusted proxy is believed about who the player is. That's the point of trusting it, and it's why the key

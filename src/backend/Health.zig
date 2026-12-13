@@ -22,6 +22,7 @@ const Entry = struct {
 const dial_warning_interval_ms = 60_000;
 
 backends: []const Backend,
+iris: ?*const @import("../net/Iris.zig") = null,
 interval_ms: u32,
 timeout_ms: u32,
 entries: [Config.max_backends]Entry = @splat(.{}),
@@ -127,7 +128,10 @@ fn check(self: *Health, io: std.Io, index: usize) void {
     var results: [2]ProbeResult = undefined;
     var select = Probe.init(io, &results);
     defer select.cancelDiscard();
-    const players_now = probeAddress(&select, &backend.address, self.timeout_ms) catch |err| {
+    const result = if (backend.transport == .nethernet)
+        probeAddress(&select, &backend.address, self.timeout_ms)
+    else if (self.iris) |iris| iris.probe(index, self.timeout_ms) else error.IrisUnavailable;
+    const players_now = result catch |err| {
         if (err == error.Canceled) return;
         entry.status.store(.unhealthy, .release);
         if (!entry.probe_failed.swap(true, .monotonic))

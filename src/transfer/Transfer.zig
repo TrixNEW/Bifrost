@@ -109,7 +109,7 @@ pub fn create(host: Host, target: Backend.Id, backend: *const Backend, epoch: St
     };
     errdefer self.world.deinit();
     errdefer self.upstream.deinit();
-    try self.dial.start(host.io, host.hostname_dials, host.transport, backend, host.notify);
+    try self.dial.start(host.io, host.hostname_dials, host.transport, target, backend, host.notify);
     errdefer self.cancelTasks(host.io);
     try self.armTimer(host);
     host.stats.bump(.transfers_started, 1);
@@ -140,7 +140,7 @@ pub fn service(self: *Transfer, host: Host) error{Canceled}!Result {
     defer span.end();
     if (self.dial.take(host.io)) |result| {
         if (result) |connection| {
-            self.client = .init(connection);
+            self.client = connection;
             self.client.?.watch(host.notify);
             self.on(host, .dialed);
             if (self.result == .running) self.upstream.connected(self.context(host)) catch self.on(host, .target_failed);

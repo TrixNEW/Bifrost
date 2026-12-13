@@ -118,6 +118,7 @@ pub fn create(gpa: std.mem.Allocator, io: std.Io, config: Config, options: Optio
         });
         created += 1;
     }
+    self.health.iris = self.proxies[0].scheduler.iris;
     var advertised: [Config.max_advertise_addresses][]const u8 = undefined;
     for (advertised[0..config.advertise_count], 0..) |*address, i| address.* = config.advertiseAddress(i);
     self.listener = try Listener.start(gpa, io, &self.transport, config.bind, .{ .context = self, .accept = dispatch }, .{

@@ -56,6 +56,7 @@ test {
     _ = NetherNet;
     _ = Listener;
     _ = Peer;
+    _ = @import("net/Iris.zig");
     _ = @import("proxy/PacketQueue.zig");
     _ = Budget;
     _ = @import("proxy/Rate.zig");

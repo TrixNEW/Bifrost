@@ -32,6 +32,34 @@ pub fn items(self: *const PacketQueue) []const []u8 {
     return self.packets.items;
 }
 
+pub fn discardPrefix(self: *PacketQueue, gpa: Allocator, count: usize) void {
+    if (count == 0) return;
+    if (count == self.items().len) return self.clear(gpa);
+    var released: usize = 0;
+    for (self.packets.items[0..count]) |packet| {
+        released += packet.len;
+        gpa.free(packet);
+    }
+    self.packets.replaceRangeAssumeCapacity(0, count, &.{});
+    self.bytes -= released;
+    if (self.budget) |budget| budget.release(released);
+}
+
+test "partial send releases capacity and budget while preserving FIFO order" {
+    const gpa = std.testing.allocator;
+    var budget: Budget = .init(5);
+    var queue: PacketQueue = .init(2, 5, &budget);
+    defer queue.deinit(gpa);
+    try queue.push(gpa, "abc");
+    try queue.push(gpa, "de");
+    queue.discardPrefix(gpa, 1);
+    try queue.push(gpa, "fgh");
+    try std.testing.expectEqualStrings("de", queue.items()[0]);
+    try std.testing.expectEqualStrings("fgh", queue.items()[1]);
+    queue.discardPrefix(gpa, 2);
+    try std.testing.expectEqual(0, budget.used.load(.monotonic));
+}
+
 pub fn clear(self: *PacketQueue, gpa: Allocator) void {
     for (self.packets.items) |packet| gpa.free(packet);
     self.packets.clearRetainingCapacity();

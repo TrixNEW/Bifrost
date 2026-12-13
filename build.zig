@@ -81,6 +81,19 @@ pub fn build(b: *std.Build) void {
         },
         .sanitize_thread = ctx.sanitize_thread,
     });
+    if (ctx.target.result.os.tag == .linux) {
+        const iris = b.lazyDependency("iris", .{ .target = ctx.target, .optimize = ctx.optimize, .@"sanitize-thread" = ctx.sanitize_thread }) orelse return;
+        const transport = iris.module("iris");
+        // Link Iris's TLS objects directly and privately. libdatachannel exports
+        // Mbed TLS symbols with a different ABI and can satisfy lazy archive references.
+        const crypto = transport.link_objects.pop().?.other_step.root_module;
+        for (crypto.link_objects.items) |obj| {
+            const sources = obj.c_source_files;
+            sources.flags = std.mem.concat(b.allocator, []const u8, &.{ sources.flags, &.{"-fvisibility=hidden"} }) catch @panic("OOM");
+        }
+        transport.addImport("iris_crypto", crypto);
+        ctx.bifrost.addImport("iris", transport);
+    }
     addTracy(ctx);
 
     addProxy(ctx);
@@ -240,6 +253,9 @@ fn addTests(ctx: Context, plugin: Plugin) void {
     const options = b.addOptions();
     options.addOption(bool, "report", b.option(bool, "transfer-report", "Print transfer stress timings and memory") orelse false);
     options.addOption(u32, "soak", b.option(u32, "soak", "Multiply the transfer stress rounds, e.g. 25 for a soak run") orelse 1);
+    options.addOption(?[]const u8, "quark_iris_config", b.option([]const u8, "quark-iris-config", "Managed configuration for two disposable Iris Quark backends"));
+    options.addOption(u8, "quark_players", b.option(u8, "quark-players", "Concurrent Quark benchmark players (1-16)") orelse 1);
+    options.addOption(?[]const u8, "quark_benchmark", b.option([]const u8, "quark-benchmark", "Managed config for a disposable Quark server with BIFROST_BENCHMARK=1"));
     options.addOption(?[]const u8, "quark_backends", b.option([]const u8, "quark-backends", "Two running proxy-only Quark test addresses, separated by a comma"));
     options.addOption(?[]const u8, "quark_proxy_key", b.option([]const u8, "quark-proxy-key", "Path to the test proxy key trusted by both Quark backends"));
     options.addOption(?[]const u8, "quark_passthrough", b.option([]const u8, "quark-passthrough", "A running Quark test address with proxy-only and xbox-auth off, for passthrough"));

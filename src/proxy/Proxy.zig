@@ -449,7 +449,7 @@ fn drain(self: *Proxy) void {
         self.scheduler.wait(@min(deadline_ms - now_ms, 100)) catch return;
         for (self.links.values()) |link| self.scheduler.schedule(link);
         self.serviceReady() catch return;
-        if (self.scheduler.hasReady()) self.scheduler.signal();
+        if (self.scheduler.iris == null and self.scheduler.hasReady()) self.scheduler.signal();
     }
 }
 
@@ -487,7 +487,7 @@ fn turn(self: *Proxy) void {
         self.stats.set(.links_active, self.links.count());
     }
     self.serviceReady() catch return self.stop();
-    if (self.scheduler.hasReady()) self.scheduler.signal();
+    if (self.scheduler.iris == null and self.scheduler.hasReady()) self.scheduler.signal();
 }
 
 fn serviceReady(self: *Proxy) error{Canceled}!void {
@@ -497,6 +497,7 @@ fn serviceReady(self: *Proxy) error{Canceled}!void {
         next = link.next_ready;
         // A full barrier: a plain store could still be in flight when the poll below finds nothing, and
         // a notify racing with it would then see the link as queued and never wake it
+        if (@import("builtin").is_test) self.scheduler.queue_wait.record(Metrics.sinceUs(self.io, link.queued_ns));
         link.queued.store(false, .seq_cst);
         link.service() catch |err| {
             // Left marked queued, the rest could never be scheduled again

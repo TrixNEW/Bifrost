@@ -38,6 +38,7 @@ pub const Host = struct {
     managed: *Managed,
     player: *Peer,
     notify: Notify,
+    local_notify: Notify,
     backend: *?Peer,
     events: Events = .{},
     source_backend: u32 = abi.no_backend,
@@ -109,7 +110,7 @@ pub fn create(host: Host, target: Backend.Id, backend: *const Backend, epoch: St
     };
     errdefer self.world.deinit();
     errdefer self.upstream.deinit();
-    try self.dial.start(host.io, host.hostname_dials, host.transport, target, backend, host.notify);
+    try self.dial.start(host.io, host.hostname_dials, host.transport, target, backend, if (backend.transport == .nethernet) host.notify else host.local_notify);
     errdefer self.cancelTasks(host.io);
     try self.armTimer(host);
     host.stats.bump(.transfers_started, 1);
@@ -183,7 +184,7 @@ pub fn service(self: *Transfer, host: Host) error{Canceled}!Result {
     }
     self.settle(host);
     if (self.result != .running or self.client == null) return self.result;
-    if (!drained) host.notify.send();
+    if (!drained) host.local_notify.send();
     return self.result;
 }
 

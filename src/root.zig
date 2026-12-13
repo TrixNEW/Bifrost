@@ -2,6 +2,11 @@ const builtin = @import("builtin");
 const loader = @import("config/loader.zig");
 const Observer = @import("protocol/Observer.zig");
 
+// The privately linked TLS objects need Iris's entropy callback even for filtered tests.
+comptime {
+    if (builtin.os.tag == .linux) _ = @import("iris").tls;
+}
+
 pub const version = @import("build_options").version;
 pub const Config = @import("config/Config.zig");
 pub const log = @import("log.zig");
@@ -57,6 +62,7 @@ test {
     _ = Listener;
     _ = Peer;
     _ = @import("net/Iris.zig");
+    _ = @import("proxy/Scheduler.zig");
     _ = @import("proxy/PacketQueue.zig");
     _ = Budget;
     _ = @import("proxy/Rate.zig");

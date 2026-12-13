@@ -107,6 +107,7 @@ network_rates: Network.Rates = .{},
 network_backend: ?*NetherNet.Connection = null,
 // Can't free the link while it's still on the ready stack
 queued: std.atomic.Value(bool) = .init(false),
+queued_ns: if (@import("builtin").is_test) u64 else void = undefined,
 next_ready: ?*Link = null,
 stage: Stage = .login,
 stage_since_ms: u64,
@@ -232,7 +233,7 @@ pub fn connect(self: *Link) !void {
         self.occupied = id;
         self.dial_started_ns = clock.ns(self.env.io);
         const backend = self.env.router.get(id);
-        self.dial.start(self.env.io, self.env.hostname_dials, self.env.transport, id, backend, Scheduler.linkNotify(self)) catch |err| {
+        self.dial.start(self.env.io, self.env.hostname_dials, self.env.transport, id, backend, if (backend.transport == .nethernet) Scheduler.linkNotify(self) else Scheduler.localNotify(self)) catch |err| {
             if (backend.transport != .nethernet) {
                 self.env.stats.bump(.backend_failures, 1);
                 self.env.router.dialFailed(self.env.io, id);
@@ -873,6 +874,7 @@ fn transferHost(self: *Link, session: *Peer) Transfer.Host {
         .managed = self.managed.?,
         .player = session,
         .notify = Scheduler.linkNotify(self),
+        .local_notify = Scheduler.localNotify(self),
         .backend = &self.backend,
         .events = self.env.events,
         .source_backend = @intCast(self.backend_id.index()),

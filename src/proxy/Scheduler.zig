@@ -7,6 +7,7 @@ const Scheduler = @This();
 io: std.Io,
 iris: ?*@import("../net/Iris.zig") = null,
 wake: std.Io.Event = .unset,
+queue_wait: if (@import("builtin").is_test) @import("Metrics.zig").Histogram else void = if (@import("builtin").is_test) .{} else {},
 ready: std.atomic.Value(?*Link) = .init(null),
 
 pub fn signal(self: *Scheduler) void {
@@ -15,7 +16,7 @@ pub fn signal(self: *Scheduler) void {
 
 pub fn wait(self: *Scheduler, timeout_ms: u64) error{Canceled}!void {
     if (self.iris) |iris| {
-        iris.poll(timeout_ms);
+        iris.poll(if (self.hasReady()) 0 else timeout_ms);
         return std.Io.checkCancel(self.io);
     }
     self.wake.waitTimeout(self.io, .{ .duration = .{ .raw = .fromMilliseconds(@intCast(timeout_ms)), .clock = .awake } }) catch |err| switch (err) {
@@ -33,6 +34,7 @@ pub fn schedule(self: *Scheduler, link: *Link) void {
 // seq_cst pairs with the worker clearing `queued` before it looks for work, so one of the two sees the other.
 fn push(self: *Scheduler, link: *Link) bool {
     if (link.queued.load(.seq_cst) or link.queued.swap(true, .seq_cst)) return false;
+    if (@import("builtin").is_test) link.queued_ns = @import("../clock.zig").ns(self.io);
     var head = self.ready.load(.monotonic);
     while (true) {
         link.next_ready = head;
@@ -56,6 +58,16 @@ pub fn linkNotify(link: *Link) Notify {
     return .{ .context = link, .call = notifyLink };
 }
 
+// Iris delivers events on the worker, immediately before it services the ready list.
+pub fn localNotify(link: *Link) Notify {
+    return .{ .context = link, .call = scheduleLocal };
+}
+
+fn scheduleLocal(context: *anyopaque) void {
+    const link: *Link = @ptrCast(@alignCast(context));
+    link.env.scheduler.schedule(link);
+}
+
 fn wakeOnly(context: *anyopaque) void {
     const self: *Scheduler = @ptrCast(@alignCast(context));
     self.signal();
@@ -66,4 +78,22 @@ fn notifyLink(context: *anyopaque) void {
     const link: *Link = @ptrCast(@alignCast(context));
     const self = link.env.scheduler;
     if (self.push(link)) self.signal();
+}
+
+test "worker-local callbacks queue once without waking the worker" {
+    var scheduler: Scheduler = .{ .io = std.testing.io };
+    var env: Link.Env = undefined;
+    env.scheduler = &scheduler;
+    var link: Link = undefined;
+    link.env = &env;
+    link.queued = .init(false);
+    localNotify(&link).send();
+    localNotify(&link).send();
+    try std.testing.expect(!scheduler.wake.isSet());
+    try std.testing.expect(scheduler.takeReady() == &link);
+    try std.testing.expect(link.next_ready == null);
+    link.queued.store(false, .seq_cst);
+    linkNotify(&link).send();
+    try std.testing.expect(scheduler.wake.isSet());
+    try std.testing.expect(scheduler.takeReady() == &link);
 }

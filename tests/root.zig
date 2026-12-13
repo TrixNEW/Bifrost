@@ -1,6 +1,11 @@
 const std = @import("std");
 const bifrost = @import("bifrost");
 
+comptime {
+    // Filtered suites still link the native objects that use Bifrost's Iris entropy callback.
+    _ = bifrost;
+}
+
 test {
     _ = @import("integration/relay.zig");
     _ = @import("integration/lifecycle.zig");

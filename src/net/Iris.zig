@@ -39,7 +39,11 @@ pub fn create(gpa: std.mem.Allocator, io: std.Io, config: *const Config, budget:
         .key = identity,
         .backends = config.backends(),
         .timeout = config.connect_timeout_ms,
-        .loop = try .init(gpa, .{ .max_connections = config.max_players +| config.max_transfers, .buffer_size = (4 << 10) + 16, .max_events_per_poll = 256, .handshakes_per_poll = 4 }),
+        .loop = try .init(gpa, .{
+            .max_connections = config.max_players +| config.max_transfers,
+            .max_events_per_poll = 256,
+            .handshakes_per_poll = 4,
+        }),
     };
     errdefer self.release();
     for (self.backends, 0..) |*backend, i| {

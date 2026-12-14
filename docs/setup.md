@@ -85,6 +85,12 @@ identity file across restarts. Rotate the pin when you replace the key.
 
 ### Iris backends on Linux
 
+The default dependency in `build.zig.zon` is the published Iris revision. To reproduce
+the local optimization runs before the next package update, use an isolated Bifrost
+checkout with a copy of iris-zig at `01267cd` in `iris-local/`. In the `.iris` dependency
+replace the URL and hash with `.path = "iris-local",` and keep `.lazy = true`. Build
+ext-iris against the same Iris revision. Do not distribute a local path override.
+
 Keep the managed session, Xbox verification and proxy allowlist settings above. Install Quark's
 optional ext-iris extension, select `name = "iris"` in `[transport]` and set `key-file` under
 `[transport.iris]` to a private P-384 PEM file. Export the backend signing key's public part with

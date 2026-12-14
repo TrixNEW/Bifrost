@@ -56,17 +56,31 @@ zig build stress -Doptimize=ReleaseFast -Dtest-filter='Quark movement' \
   -Dquark-benchmark=/path/to/test/bifrost.toml -Dquark-players=8
 ```
 
-Each of 1 to 16 players sends 200 ordered PlayerAuthInput and attack pairs, changing the
-requested radius during play. The fixture places a dummy two blocks ahead and cancels its
-damage. Quark sends markers from PlayerMoveEvent and EntityDamageByEntityEvent. The
+Set the proxy and backend player limits high enough for the requested load. The fixture
+accepts 1 to 500 players. Set `BIFROST_PLAYERS` on the compiled test process to override
+`-Dquark-players` without recompiling. `BIFROST_JOIN_MS` sets the interval between new
+connections (40 ms by default). Each client signs in with its own key and XUID. All wait
+for the last spawn before sending 200 ordered PlayerAuthInput and attack pairs, varying
+the requested chunk radius and performing a checked virtual-container transaction.
+A timeout, missing chunk traffic, failed stack request or missing inventory open fails the run.
+The fixture places a dummy two blocks ahead and cancels its damage. Quark sends markers from PlayerMoveEvent and EntityDamageByEntityEvent. The
 client waits for both before sending the next pair. Percentiles cover send to returned marker
 including client transport, proxy processing, server scheduling and the return trip.
-The elapsed total includes joining. Allocation counts cover the proxy fixture's Zig allocator
+The elapsed total includes joining and shutdown. Active time starts at the shared barrier
+and includes client teardown. A round trip exceeding five seconds fails the run. The p99.9
+statistic uses nearest rank, so at one player it is the maximum of only 200 samples.
+The test records the time from scheduling a link to servicing it in power-of-two microsecond
+buckets. This includes join and shutdown work. Iris wakeups count eventfd notifications
+consumed by the proxy. Context switches are reported separately by GNU time.
+
+Allocation counts cover the proxy fixture's Zig allocator
 after startup, excluding PHP and native library allocations. For CPU time and peak RSS, run the
 compiled test binary under `/usr/bin/time -v` with the same build mode and player count for each
 transport. These process figures include the synthetic clients and exclude the Quark processes.
 Movement events can wait for a server tick. This test
 does not measure sustained capacity, determine whether a hit should count, or exercise Lumos.
+Run the [raw transport benchmark](../tests/bench/raw.md) for a tick-independent comparison.
+The [measured results](results/iris.md) include failed runs and measurement limits.
 
 For passthrough, start a third instance with `proxy-only` and `xbox-auth` off and the same plugin. The test logs in
 with a self-signed token, as an offline client does, then checks the same container and stack request and a

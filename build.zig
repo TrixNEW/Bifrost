@@ -93,6 +93,17 @@ pub fn build(b: *std.Build) void {
         }
         transport.addImport("iris_crypto", crypto);
         ctx.bifrost.addImport("iris", transport);
+        const raw = b.addExecutable(.{ .name = "bifrost-raw", .root_module = ctx.module("tests/bench/raw.zig", &.{
+            .{ .name = "iris", .module = transport },
+            .{ .name = "nethernet", .module = ctx.nethernet },
+            .{ .name = "bifrost", .module = ctx.bifrost },
+            .{ .name = "counter", .module = ctx.module("tests/support/FailOnce.zig", &.{}) },
+        }) });
+        b.step("raw-bench-build", "Build the Linux transport benchmark").dependOn(&b.addInstallArtifact(raw, .{}).step);
+        const run_raw = b.addRunArtifact(raw);
+        ctx.native(run_raw);
+        run_raw.addPassthruArgs();
+        b.step("raw-bench", "Measure reliable transport round trips without game ticks").dependOn(&run_raw.step);
     }
     addTracy(ctx);
 
@@ -254,7 +265,7 @@ fn addTests(ctx: Context, plugin: Plugin) void {
     options.addOption(bool, "report", b.option(bool, "transfer-report", "Print transfer stress timings and memory") orelse false);
     options.addOption(u32, "soak", b.option(u32, "soak", "Multiply the transfer stress rounds, e.g. 25 for a soak run") orelse 1);
     options.addOption(?[]const u8, "quark_iris_config", b.option([]const u8, "quark-iris-config", "Managed configuration for two disposable Iris Quark backends"));
-    options.addOption(u8, "quark_players", b.option(u8, "quark-players", "Concurrent Quark benchmark players (1-16)") orelse 1);
+    options.addOption(u16, "quark_players", b.option(u16, "quark-players", "Concurrent Quark benchmark players (1-500)") orelse 1);
     options.addOption(?[]const u8, "quark_benchmark", b.option([]const u8, "quark-benchmark", "Managed config for a disposable Quark server with BIFROST_BENCHMARK=1"));
     options.addOption(?[]const u8, "quark_backends", b.option([]const u8, "quark-backends", "Two running proxy-only Quark test addresses, separated by a comma"));
     options.addOption(?[]const u8, "quark_proxy_key", b.option([]const u8, "quark-proxy-key", "Path to the test proxy key trusted by both Quark backends"));

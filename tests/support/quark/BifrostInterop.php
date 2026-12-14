@@ -25,7 +25,7 @@ use quark\scheduler\ClosureTask;
  */
 class Main extends PluginBase implements Listener{
 	public function onEnable() : void{
-		$listener = getenv("BIFROST_BENCHMARK") === "1" ? new LatencyListener() : $this;
+		$listener = getenv("BIFROST_BENCHMARK") === "1" ? new LatencyListener($this) : $this;
 		$this->getServer()->getPluginManager()->registerEvents($listener, $this);
 	}
 
@@ -45,6 +45,9 @@ class Main extends PluginBase implements Listener{
 }
 
 final class LatencyListener implements Listener{
+	private array $moves = [];
+
+	public function __construct(private Main $plugin){}
 	/** @var array<int, Human> */
 	private array $targets = [];
 
@@ -59,6 +62,8 @@ final class LatencyListener implements Listener{
 		$target->setCanSaveWithChunk(false);
 		$target->setHasGravity(false);
 		$target->spawnToAll();
+		$player->getInventory()->clearAll();
+		$this->moves[$player->getId()] = 0;
 		$this->targets[$player->getId()] = $target;
 		$this->mark($player, $target->getId());
 	}
@@ -66,6 +71,12 @@ final class LatencyListener implements Listener{
 	public function onMove(PlayerMoveEvent $event) : void{
 		$player = $event->getPlayer();
 		if(isset($this->targets[$player->getId()])){
+			if(++$this->moves[$player->getId()] === 50 + $player->getId() % 100){
+				$inventory = VirtualInventory::create(9, "interop", $this->plugin);
+				$inventory->setEditable();
+				$inventory->setItem(0, VanillaItems::DIAMOND());
+				$inventory->open($player);
+			}
 			$this->mark($player, 0x100000000 + (int) $event->getTo()->yaw);
 		}
 	}
@@ -84,7 +95,7 @@ final class LatencyListener implements Listener{
 			$server = $event->getPlayer()->getServer();
 			$server->getLogger()->info("Benchmark snapshot: " . $server->getTicksPerSecondAverage() . " TPS, " . $server->getTickUsageAverage() . "% tick usage, " . memory_get_peak_usage(true) . " peak PHP bytes");
 			$this->targets[$id]->flagForDespawn();
-			unset($this->targets[$id]);
+			unset($this->targets[$id], $this->moves[$id]);
 		}
 	}
 }

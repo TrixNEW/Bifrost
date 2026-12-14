@@ -73,10 +73,12 @@ fn managedQuark(input: bifrost.Config, proxy_key: bedwire.crypto.spki.Ecdsa.KeyP
         defer player.destroy();
         try join(player, .fixture_signed);
         try gameplay(player, 5);
-        try takeFromVirtual(player, try awaitVirtualOpen(player, 1), -1);
+        try takeFromVirtual(player, try awaitVirtualOpen(player, 1), -1, 0);
         for (1..hops + 1) |hop| {
+            const transfer_start = std.Io.Clock.awake.now(io);
             try running.proxy.requestTransfer(1, .of(@intCast(hop % 2)));
             try pumpUntil(player, Committed{ .running = &running, .transfers = hop, .changes = player.changes.items.len });
+            std.debug.print("Transfer commit and dimension change us={d}\n", .{transfer_start.durationTo(std.Io.Clock.awake.now(io)).toMicroseconds()});
             const request = try player.last(.virtual_container_close);
             try std.testing.expectEqual(.request, request.kind);
             try std.testing.expectEqual(.server_requested, request.cause);
@@ -87,7 +89,7 @@ fn managedQuark(input: bifrost.Config, proxy_key: bedwire.crypto.spki.Ecdsa.KeyP
             try gameplay(player, @intCast(5 - hop % 2));
         }
         const open = try player.last(.virtual_container_open);
-        try takeFromVirtual(player, open, -3);
+        try takeFromVirtual(player, open, -3, 0);
         try closeVirtual(player, open.session_id, .user_closed);
         const stats = running.proxy.stats.snapshot();
         try std.testing.expectEqual(@as(u64, hops), stats.transfers_committed);
@@ -120,43 +122,87 @@ test "Quark movement and attack latency with chunk traffic" {
     try running.startWith(io, counting.allocator(), config, .{ .auth = .{ .verify = &keys }, .proxy_key = key });
     defer running.deinit();
     const baseline = counting.allocations();
-    const count = @import("test_options").quark_players;
-    if (count == 0 or count > 16) return error.InvalidPlayerCount;
-    var moves: [200 * 16]u64 = undefined;
-    var attacks: [moves.len]u64 = undefined;
-    var tasks: [16]std.Io.Future(anyerror!void) = undefined;
+    const count = if (std.c.getenv("BIFROST_PLAYERS")) |value| try std.fmt.parseInt(usize, std.mem.span(value), 10) else @as(usize, @import("test_options").quark_players);
+    if (count == 0 or count > 500 or count > config.max_players) return error.InvalidPlayerCount;
+    const join_ms = if (std.c.getenv("BIFROST_JOIN_MS")) |v| try std.fmt.parseInt(u16, std.mem.span(v), 10) else 40;
+    const size = count * 200;
+    const moves = try gpa.alloc(u64, size);
+    defer gpa.free(moves);
+    const attacks = try gpa.alloc(u64, size);
+    defer gpa.free(attacks);
+    const tasks = try gpa.alloc(std.Io.Future(anyerror!void), count);
+    defer gpa.free(tasks);
+    var start: Start = .{ .remaining = .init(count) };
     const begin = std.Io.Clock.awake.now(io);
     var started: usize = 0;
-    defer for (tasks[0..started]) |*task| {
-        task.cancel(io) catch {};
-    };
-    for (tasks[0..count], 0..) |*task, i| {
-        task.* = try io.concurrent(measure, .{ running.address(), @as(u8, @intCast(i + 2)), moves[i * 200 ..][0..200], attacks[i * 200 ..][0..200] });
+    defer {
+        start.failed.store(true, .release);
+        start.ready.set(io);
+        for (tasks[0..started]) |*task| task.cancel(io) catch {};
+    }
+    for (tasks, 0..) |*task, i| {
+        if (i != 0) try io.sleep(.fromMilliseconds(join_ms), .awake);
+        if (start.failed.load(.acquire)) break;
+        task.* = try io.concurrent(measure, .{ running.address(), @as(u16, @intCast(i + 2)), moves[i * 200 ..][0..200], attacks[i * 200 ..][0..200], &start });
         started += 1;
     }
     while (started != 0) {
         started -= 1;
         try tasks[started].await(io);
     }
-    const size = @as(usize, count) * 200;
+    if (start.failed.load(.acquire)) return error.BenchmarkIncomplete;
+    const active = start.begin.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds();
+    running.stop();
+    const wait = running.proxy.scheduler.queue_wait;
+    std.debug.print("Queue wait us total={d} log2 buckets={any}\n", .{ wait.sum_us, wait.counts });
+    if (@import("builtin").os.tag == .linux) {
+        if (running.proxy.scheduler.iris) |iris| {
+            const metrics = iris.loop.getStats();
+            std.debug.print("Iris polls={d} wakeups={d} blocked={d} buffers={d}\n", .{ metrics.polls, metrics.wakeups, metrics.send_would_block, metrics.buffer_bytes });
+        }
+    }
     const stats = running.proxy.stats.snapshot();
     std.debug.print("Proxy allocations {d}, bytes sent to players {d}, to backends {d}\n", .{ counting.allocations() - baseline, stats.bytes_to_player, stats.bytes_to_backend });
+    std.debug.print("Active ms={d}, backlog pauses={d}, backend failures={d}, dropped unreliable={d}\n", .{ active, stats.backlog_pauses, stats.backend_failures, stats.unreliable_dropped });
     const elapsed = begin.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds();
     std.debug.print("Quark {t}: {d} players, {d} pairs in {d} ms including joins\n", .{ config.backends()[0].transport, count, size, elapsed });
     for ([_][]u64{ moves[0..size], attacks[0..size] }, [_][]const u8{ "move", "attack" }) |times, label| {
         std.mem.sort(u64, times, {}, std.sort.asc(u64));
-        std.debug.print("{s} RTT us p50={d} p95={d} p99={d}\n", .{ label, times[size / 2 - 1] / 1000, times[size * 95 / 100 - 1] / 1000, times[size * 99 / 100 - 1] / 1000 });
+        std.debug.print("{s} RTT us p50={d} p95={d} p99={d} p99.9={d}\n", .{ label, times[size / 2 - 1] / 1000, times[size * 95 / 100 - 1] / 1000, times[size * 99 / 100 - 1] / 1000, times[(size * 999 + 999) / 1000 - 1] / 1000 });
     }
 }
 
-fn measure(address: std.Io.net.IpAddress, seed: u8, moves: *[200]u64, attacks: *[200]u64) anyerror!void {
+const Start = struct {
+    remaining: std.atomic.Value(usize),
+    failed: std.atomic.Value(bool) = .init(false),
+    ready: std.Io.Event = .unset,
+    begin: std.Io.Timestamp = undefined,
+};
+
+fn measure(address: std.Io.net.IpAddress, seed: u16, moves: *[200]u64, attacks: *[200]u64, start_gate: *Start) anyerror!void {
+    measurePlayer(address, seed, moves, attacks, start_gate) catch |err| {
+        if (!start_gate.failed.swap(true, .acq_rel)) std.debug.print("Player {d} failed {t}, waiting {d}\n", .{ seed, err, start_gate.remaining.load(.acquire) });
+        start_gate.ready.set(io);
+        return err;
+    };
+}
+
+fn measurePlayer(address: std.Io.net.IpAddress, seed: u16, moves: *[200]u64, attacks: *[200]u64, start_gate: *Start) !void {
     const player = try Player.connectWithLimits(io, address, seed, bifrost.Managed.limits);
     defer player.destroy();
     var name: [16]u8 = undefined;
     var xuid: [16]u8 = undefined;
-    const spawn = try joinPosition(player, .fixture_signed, try std.fmt.bufPrint(&name, "Iris{d}", .{seed}), try std.fmt.bufPrint(&xuid, "25354000000000{d:0>2}", .{seed}));
+    const spawn = try joinPosition(player, .fixture_signed, try std.fmt.bufPrint(&name, "Iris{d}", .{seed}), try std.fmt.bufPrint(&xuid, "2535400000000{d:0>3}", .{seed}));
     const target = (try waitFor(player, .network_stack_latency)).creation_time;
     if (target == 0 or target > std.math.maxInt(u32)) return error.ExpectedBenchmarkTarget;
+    if (start_gate.remaining.fetchSub(1, .acq_rel) == 1) {
+        start_gate.begin = std.Io.Clock.awake.now(io);
+        start_gate.ready.set(io);
+    } else {
+        try start_gate.ready.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(90), .clock = .awake } });
+    }
+    if (start_gate.failed.load(.acquire)) return error.BenchmarkIncomplete;
+    var inventory = false;
     var chunks: usize = 0;
     var chunk_bytes: usize = 0;
     const begin = std.Io.Clock.awake.now(io);
@@ -206,6 +252,7 @@ fn measure(address: std.Io.net.IpAddress, seed: u8, moves: *[200]u64, attacks: *
         try player.send(&.{ input, hit });
         move.* = 0;
         attack.* = 0;
+        var open: ?protocol.packets.virtual_container_open.Packet = null;
         while (move.* == 0 or attack.* == 0) {
             var packets = try player.receive();
             defer packets.deinit();
@@ -216,6 +263,11 @@ fn measure(address: std.Io.net.IpAddress, seed: u8, moves: *[200]u64, attacks: *
                 .level_chunk => {
                     chunks += 1;
                     chunk_bytes += packet.bytes.len;
+                },
+                .virtual_container_open => {
+                    try player.actor_packets.ensureUnusedCapacity(gpa, 1);
+                    player.actor_packets.appendAssumeCapacity(try gpa.dupe(u8, packet.bytes));
+                    open = try player.last(.virtual_container_open);
                 },
                 .network_stack_latency => {
                     const marker = (try protocol.typed.decode(packet.bytes, .{})).packet.network_stack_latency;
@@ -229,7 +281,14 @@ fn measure(address: std.Io.net.IpAddress, seed: u8, moves: *[200]u64, attacks: *
                 else => {},
             };
         }
+        if (open) |container| {
+            if (inventory) return error.DuplicateInventory;
+            try takeFromVirtual(player, container, -1, 1);
+            try closeVirtual(player, container.session_id, .user_closed);
+            inventory = true;
+        }
     }
+    if (!inventory) return error.MissingInventory;
     if (chunks == 0) return error.NoChunkTraffic;
     std.debug.print("Player {d}: {d} samples in {d} ms, {d} chunks ({d} decoded bytes)\n", .{ seed, moves.len, begin.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds(), chunks, chunk_bytes });
 }
@@ -249,7 +308,7 @@ test "Quark passthrough backend supports join, inventory, virtual containers and
         try join(player, .self_signed);
         try gameplay(player, 5);
         const open = try awaitVirtualOpen(player, 1);
-        try takeFromVirtual(player, open, -1);
+        try takeFromVirtual(player, open, -1, 0);
         try closeVirtual(player, open.session_id, .user_closed);
     }
     try running.waitForStat(.links_closed, 1);
@@ -304,7 +363,7 @@ fn closeVirtual(player: *Player, session_id: u64, cause: protocol.packets.virtua
     try std.testing.expectEqual(session_id, confirmed.session_id);
 }
 
-fn takeFromVirtual(player: *Player, open: protocol.packets.virtual_container_open.Packet, request_id: i32) !void {
+fn takeFromVirtual(player: *Player, open: protocol.packets.virtual_container_open.Packet, request_id: i32, hotbar_slot: u8) !void {
     var slots = open.slots.iterator();
     const diamond = (try slots.next()) orelse return error.QuarkVirtualContainerEmpty;
     const slot = protocol.types.StackRequestSlotInfo;
@@ -312,7 +371,7 @@ fn takeFromVirtual(player: *Player, open: protocol.packets.virtual_container_ope
         .action_type = .take,
         .amount = 1,
         .source = slot{ .full_container_name = .{ .container_name = .virtual_container, .dynamic_id = null }, .slot = 0, .net_id_variant = diamond.net_id_variant orelse return error.QuarkStackHasNoNetId },
-        .destination = slot{ .full_container_name = .{ .container_name = .hotbarcontainer, .dynamic_id = null }, .slot = 0, .net_id_variant = 0 },
+        .destination = slot{ .full_container_name = .{ .container_name = .hotbarcontainer, .dynamic_id = null }, .slot = hotbar_slot, .net_id_variant = 0 },
     } }};
     const requests = [_]protocol.packets.item_stack_request.ItemStackRequestPacketData{.{
         .client_request_id = request_id,

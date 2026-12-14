@@ -63,14 +63,18 @@ pub const Player = struct {
         return connectWithLimits(io, address, seed, limits);
     }
 
-    pub fn connectWithLimits(io: std.Io, address: IpAddress, seed: u8, player_limits: bedwire.Limits) !*Player {
+    pub fn connectWithLimits(io: std.Io, address: IpAddress, seed: u16, player_limits: bedwire.Limits) !*Player {
         const self = try gpa.create(Player);
         errdefer gpa.destroy(self);
         const pool = try gpa.create(bedwire.BufferPool);
         errdefer gpa.destroy(pool);
         pool.* = try .init(gpa, player_limits, .conservative());
         errdefer pool.deinit();
-        const key = try proxyKey(seed);
+        const key = if (seed <= 255) try proxyKey(@intCast(seed)) else blk: {
+            var bytes: [Ecdsa.KeyPair.seed_length]u8 = @splat(0);
+            std.mem.writeInt(u16, bytes[0..2], seed, .big);
+            break :blk try Ecdsa.KeyPair.generateDeterministic(bytes);
+        };
         self.* = .{
             .io = io,
             .connection = try fixtures.dialAs(io, address, key),

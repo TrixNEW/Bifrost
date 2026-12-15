@@ -4,7 +4,7 @@ The recommended setup is **managed mode with auth on**. Bifrost checks each play
 Quark on their behalf with a key Quark trusts. Quark gets the player's name, UUID, XUID, skin and real IP.
 
 ```
-player ──NetherNet──> Bifrost (public, verifies Xbox) ──Iris or NetherNet──> Quark (private, trusts Bifrost's key)
+player â”€â”€NetherNetâ”€â”€> Bifrost (public, verifies Xbox) â”€â”€Iris or NetherNetâ”€â”€> Quark (private, trusts Bifrost's key)
 ```
 
 ## 1. Bifrost
@@ -85,11 +85,8 @@ identity file across restarts. Rotate the pin when you replace the key.
 
 ### Iris backends on Linux
 
-The default dependency in `build.zig.zon` is the published Iris revision. To reproduce
-the local optimization runs before the next package update, use an isolated Bifrost
-checkout with a copy of iris-zig at `01267cd` in `iris-local/`. In the `.iris` dependency
-replace the URL and hash with `.path = "iris-local",` and keep `.lazy = true`. Build
-ext-iris against the same Iris revision. Do not distribute a local path override.
+Build ext-iris against the same iris-zig revision pinned in Bifrost's `build.zig.zon`.
+The default build fetches the published package and verifies its hash.
 
 Keep the managed session, Xbox verification and proxy allowlist settings above. Install Quark's
 optional ext-iris extension, select `name = "iris"` in `[transport]` and set `key-file` under

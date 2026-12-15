@@ -5,8 +5,8 @@
     .minimum_zig_version = "0.17.0",
     .dependencies = .{
         .iris = .{
-            .url = "git+https://github.com/TrixNEW/iris-zig#56f7b52543c4e8a51b7740e4935112399fb2af98",
-            .hash = "iris-0.1.0-3KuOH8IvAwDHnPmXIPG7uPct2AAsAsMxrC9BZVV5ZTeo",
+            .url = "git+https://github.com/TrixNEW/iris-zig#eae001130a300e4ba956af91c838b9eca18649a3",
+            .hash = "iris-0.1.0-3KuOH8pDAwC09_S2ua_9_9YjSEwbcKJM08spcPSBTO0c",
             .lazy = true,
         },
         .nethernet = .{

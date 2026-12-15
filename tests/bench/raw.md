@@ -40,7 +40,7 @@ and 32 warmup rounds. Tracing perturbs scheduling, so discard traced timing resu
 
 The [baseline](../../docs/results/raw-baseline.csv) uses Bifrost e2517dc (including the
 partial-flush fix) and Iris 56f7b52 with this harness. The [final run](../../docs/results/raw-final.csv)
-uses Iris 01267cd. The driver exercises the native transports directly, so neither run
+uses Iris a1d66a3. The driver exercises the native transports directly, so neither run
 exercises Bifrost's application queues. Both include the NetherNet control. The baseline predates reporting
 of the Iris eventfd and would-block counters, so those cells are empty. Allocation counts exclude
 libdatachannel and Mbed TLS heap operations. CPU times are rounded to 0.01 seconds.

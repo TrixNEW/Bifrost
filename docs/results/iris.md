@@ -8,15 +8,14 @@ numbers to identify bottlenecks, not as capacity guarantees or precise causal es
 
 | Component | Before | After |
 |---|---|---|
-| Iris | 56f7b52 | 01267cd |
+| Iris | 56f7b52 | a1d66a3 |
 | ext-iris | 6f95cff | 1e34b44 |
 | Bifrost | e2517dc, including partial flush | 80b64ad |
 | Quark | 57741473e | 5f59076da |
 
 The benchmark fixture and queue instrumentation were applied to both versions. The final
-Bifrost run used a local Iris source override as described in [setup](../setup.md).
-The default remote dependency stays on the published revision until the new revision
-is available upstream.
+Bifrost run used a local Iris checkout whose source matches published revision `a1d66a3`.
+The current dependency also includes subsequent event and frame timeout fixes.
 
 ## Raw transport
 

@@ -270,11 +270,14 @@ fn measurePlayer(address: std.Io.net.IpAddress, seed: u16, moves: *[200]u64, att
                     open = try player.last(.virtual_container_open);
                 },
                 .network_stack_latency => {
-                    const marker = (try protocol.typed.decode(packet.bytes, .{})).packet.network_stack_latency;
-                    if (marker.is_from_server) continue;
+                    const marker = try latencyMarker(player, packet.bytes) orelse continue;
                     switch (marker.creation_time -| yaw) {
-                        0x100000000 => move.* = elapsed,
-                        0x200000000 => attack.* = elapsed,
+                        0x100000000 => if (move.* == 0) {
+                            move.* = elapsed;
+                        } else return error.DuplicateMovement,
+                        0x200000000 => if (attack.* == 0) {
+                            attack.* = elapsed;
+                        } else return error.DuplicateAttack,
                         else => return error.UnexpectedBenchmarkMarker,
                     }
                 },
@@ -448,6 +451,17 @@ fn requestRadius(player: *Player, radius: i32) !void {
     try player.send(&.{try sample.typedPacket(&buffer, .{ .request_chunk_radius = .{ .chunk_radius = radius, .max_chunk_radius = 12 } })});
 }
 
+fn latencyMarker(player: *Player, bytes: []const u8) !?protocol.packets.network_stack_latency.Packet {
+    const marker = (try protocol.typed.decode(bytes, .{})).packet.network_stack_latency;
+    if (!marker.is_from_server) return marker;
+    var buffer: [16]u8 = undefined;
+    try player.send(&.{try sample.typedPacket(&buffer, .{ .network_stack_latency = .{
+        .creation_time = marker.creation_time,
+        .is_from_server = false,
+    } })});
+    return null;
+}
+
 fn waitFor(player: *Player, comptime kind: protocol.PacketKind) !@FieldType(protocol.typed.Packet, @tagName(kind)) {
     for (0..512) |_| {
         var packets = try player.receive();
@@ -455,12 +469,18 @@ fn waitFor(player: *Player, comptime kind: protocol.PacketKind) !@FieldType(prot
         while (packets.next()) |packet| {
             if (packet.kind == .disconnect) return error.QuarkDisconnected;
             const received = protocol.registry.packetKind(packet.id) orelse continue;
+            if (received == .network_stack_latency) {
+                const marker = try latencyMarker(player, packet.bytes) orelse continue;
+                if (kind == .network_stack_latency) return marker;
+            }
             try player.kinds.append(gpa, received);
-            if (received == .virtual_container_open or received == .virtual_container_close) {
+            // Stack response iterators borrow the encoded packet beyond packets.deinit().
+            if (received == .virtual_container_open or received == .virtual_container_close or received == .item_stack_response) {
                 try player.actor_packets.ensureUnusedCapacity(gpa, 1);
                 player.actor_packets.appendAssumeCapacity(try gpa.dupe(u8, packet.bytes));
             }
             if (received == kind) {
+                if (kind == .item_stack_response) return player.last(kind);
                 const decoded = try protocol.typed.decode(packet.bytes, .{});
                 return @field(decoded.packet, @tagName(kind));
             }

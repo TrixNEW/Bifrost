@@ -75,7 +75,12 @@ pub fn next(self: *Peer) !?NetherNet.Message {
 }
 
 pub fn backlogged(self: *Peer, mark: usize) bool {
-    if (self.connection == .iris) return self.connection.iris.tx.items().len != 0;
+    if (self.connection == .iris) {
+        // A redirect or kick can arrive in the same poll as the close. Let next()
+        // deliver it before a failed player send tears down the session.
+        const ch = self.connection.iris;
+        return ch.failure != null or ch.tx.items().len != 0;
+    }
     if (self.buffered_bound < mark) return false;
     self.buffered_bound = self.connection.nethernet.bufferedAmount() catch return false;
     return self.buffered_bound >= mark;
@@ -124,4 +129,22 @@ test "send backlog accounting covers empty and fragmented frames" {
     try std.testing.expectEqual(@as(usize, 2), sendQueueBound(1, .reliable));
     try std.testing.expectEqual(@as(usize, 1025), sendQueueBound(1024, .unreliable));
     try std.testing.expectEqual(1024 + nethernet.framing.maximum_segments, sendQueueBound(1024, .reliable));
+}
+
+test "an Iris close stops player sends before the last backend messages are consumed" {
+    if (!Iris.supported) return error.SkipZigTest;
+    var channel: Iris.Channel = undefined;
+    channel.failure = null;
+    channel.tx = .init(1, 64, null);
+    channel.rx = .init(2, 64, null);
+    channel.read = 0;
+    defer channel.rx.deinit(std.testing.allocator);
+    var peer: Peer = .{ .connection = .{ .iris = &channel } };
+    try std.testing.expect(!peer.backlogged(NetherNet.backlog_bytes));
+    try channel.rx.push(std.testing.allocator, "redirect");
+    try channel.rx.push(std.testing.allocator, "kick");
+    channel.failure = error.BackendClosed;
+    try std.testing.expect(peer.backlogged(NetherNet.backlog_bytes));
+    try std.testing.expectEqualStrings("redirect", (try peer.next()).?.data);
+    try std.testing.expectEqualStrings("kick", (try peer.next()).?.data);
 }

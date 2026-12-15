@@ -613,7 +613,10 @@ fn pumpBackend(self: *Link) void {
     // Only a player who is behind starts the slow-player clock
     if (paused and self.playerBacklogged()) return self.pause();
     // A full transfer hold empties on the client's ack, which runs this again
-    if (paused and self.holdFull()) return self.env.stats.bump(.hold_pauses, 1);
+    if (paused and self.holdFull()) {
+        if (!backend.connected()) return self.fail(error.BackendClosed);
+        return self.env.stats.bump(.hold_pauses, 1);
+    }
     if (!drained) self.env.scheduler.schedule(self);
 }
 

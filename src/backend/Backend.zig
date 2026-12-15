@@ -105,13 +105,17 @@ iris_paths: [max_iris_paths]u8 = undefined,
 iris_ends: [3]u16 = @splat(0),
 
 pub fn setIrisPaths(self: *Backend, paths: [3][]const u8) error{InvalidPath}!void {
+    var storage: [max_iris_paths]u8 = undefined;
+    var ends: [3]u16 = undefined;
     var offset: usize = 0;
-    for (paths, &self.iris_ends) |path, *end| {
-        if (path.len > self.iris_paths.len - offset or std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidPath;
-        @memcpy(self.iris_paths[offset..][0..path.len], path);
+    for (paths, &ends) |path, *end| {
+        if (path.len > storage.len - offset or std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidPath;
+        @memcpy(storage[offset..][0..path.len], path);
         offset += path.len;
         end.* = @intCast(offset);
     }
+    @memcpy(self.iris_paths[0..offset], storage[0..offset]);
+    self.iris_ends = ends;
 }
 
 pub fn irisPath(self: *const Backend) []const u8 {
@@ -162,6 +166,16 @@ pub fn format(self: Backend, w: *std.Io.Writer) std.Io.Writer.Error!void {
     const address_text = std.fmt.bufPrint(&buffer, "{f}", .{self.address}) catch "";
     if (std.mem.eql(u8, address_text, self.name())) return w.writeAll(self.name());
     try w.print("{s} ({f})", .{ self.name(), self.address });
+}
+
+test "Iris path updates are atomic and can reuse existing paths" {
+    var backend = try init(null, .{ .ip4 = .loopback(1) });
+    try backend.setIrisPaths(.{ "ca", "cert", "key" });
+    try std.testing.expectError(error.InvalidPath, backend.setIrisPaths(.{ "other-ca", "bad\x00path", "key" }));
+    try std.testing.expectEqualStrings("ca", backend.irisCa());
+    try backend.setIrisPaths(.{ "other-ca", backend.irisCert(), backend.irisKey() });
+    try std.testing.expectEqualStrings("cert", backend.irisCert());
+    try std.testing.expectEqualStrings("key", backend.irisKey());
 }
 
 test "unnamed backends are named after their address" {

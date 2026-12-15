@@ -135,7 +135,7 @@ fn check(self: *Health, io: std.Io, index: usize) void {
         if (err == error.Canceled) return;
         entry.status.store(.unhealthy, .release);
         if (!entry.probe_failed.swap(true, .monotonic))
-            log.warn("{f} is down: {s} ({t})", .{ backend.*, probeFailure(err), err })
+            log.warn("{f} is down: {s} ({t})", .{ backend.*, if (backend.transport == .nethernet) probeFailure(err) else @tagName(backend.transport), err })
         else
             log.debug("{f} still down: {t}", .{ backend.*, err });
         return;

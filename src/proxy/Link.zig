@@ -807,10 +807,11 @@ fn adopt(self: *Link, result: Dial.Result) void {
         self.env.stats.bump(.backend_failures, 1);
         if (err == error.Canceled) return self.closeSession();
         const warn = if (self.env.router.health) |health| health.warnDial(self.backend_id, clock.ms(self.env.io)) else true;
+        const reason = if (backend.transport == .nethernet) NetherNet.describe(err) else @tagName(backend.transport);
         if (warn)
-            backend_log.warn("Can't reach {f}: {s} ({t}, {f})", .{ backend.*, NetherNet.describe(err), err, took })
+            backend_log.warn("Can't reach {f}: {s} ({t}, {f})", .{ backend.*, reason, err, took })
         else
-            backend_log.debug("Can't reach {f} for {f}: {s} ({t}, {f})", .{ backend.*, self.who(), NetherNet.describe(err), err, took });
+            backend_log.debug("Can't reach {f} for {f}: {s} ({t}, {f})", .{ backend.*, self.who(), reason, err, took });
         self.env.router.dialFailed(self.env.io, self.backend_id);
         self.vacate();
         if (self.session == null) return;

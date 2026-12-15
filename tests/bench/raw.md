@@ -19,6 +19,8 @@ python3 tests/bench/raw.py zig-out/bin/bifrost-raw "$PKI" > results.csv
 
 Each process runs both native endpoints on loopback, authenticating NetherNet with pinned
 identities, Unix with peer credentials and mTLS with CA verification and peer pins.
+The runner covers 1, 8, 32, 50, 150, 300, 500 and 1,000 peers. It measures 1,024
+round trips per peer, reduced to 1,000 at 1,000 peers to keep the million-sample limit.
 Endpoints connect sequentially, then run concurrently. Each peer sends another reliable
 message as soon as it receives its echo. The harness checks size, peer ID and sequence.
 Every 32nd message is 16 KiB, staggered across peers. The rest are 128 bytes.

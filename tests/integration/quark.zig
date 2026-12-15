@@ -122,6 +122,15 @@ test "Quark movement and attack latency with chunk traffic" {
     try running.startWith(io, counting.allocator(), config, .{ .auth = .{ .verify = &keys }, .proxy_key = key });
     defer running.deinit();
     const baseline = counting.allocations();
+    errdefer {
+        const signaling = running.listener.metrics();
+        std.debug.print("Signaling joins={d} accepted={d} active={d}\n", .{ signaling.joins, signaling.accepted, signaling.active_negotiations });
+        for (std.enums.values(bifrost.Listener.Rejection), signaling.rejections.values) |reason, amount| {
+            if (amount != 0) std.debug.print("Signaling rejected {t}={d}\n", .{ reason, amount });
+        }
+        const stats = running.proxy.stats.snapshot();
+        std.debug.print("Backlog pauses={d}, backend failures={d}, dropped unreliable={d}\n", .{ stats.backlog_pauses, stats.backend_failures, stats.unreliable_dropped });
+    }
     const count = if (std.c.getenv("BIFROST_PLAYERS")) |value| try std.fmt.parseInt(usize, std.mem.span(value), 10) else @as(usize, @import("test_options").quark_players);
     if (count == 0 or count > 500 or count > config.max_players) return error.InvalidPlayerCount;
     const join_ms = if (std.c.getenv("BIFROST_JOIN_MS")) |v| try std.fmt.parseInt(u16, std.mem.span(v), 10) else 40;

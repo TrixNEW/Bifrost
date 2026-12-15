@@ -7,7 +7,7 @@ import tempfile
 from pathlib import Path
 
 MODES = ("unix", "tls", "nethernet")
-PEERS = (1, 8, 50, 150, 500)
+PEERS = (1, 8, 32, 50, 150, 300, 500, 1000)
 TIMING = "user_s=%U system_s=%S rss_kib=%M voluntary=%w involuntary=%c wall_s=%e"
 FIELDS = (
     "mode players rtts rtts_s allocs live_bytes waits wakeups would_block "
@@ -45,10 +45,11 @@ def main(binary, pki):
         args = {"unix": [Path(directory).absolute() / "raw.sock"], "tls": [pki], "nethernet": []}
         results = {}
         for peers in PEERS:
+            rounds = min(1024, 1_000_000 // peers)
             for mode in MODES:
-                output = run(["/usr/bin/time", "-f", TIMING, binary, mode, str(peers), "1024", *args[mode]])
+                output = run(["/usr/bin/time", "-f", TIMING, binary, mode, str(peers), str(rounds), *args[mode]])
                 row = metrics(output)
-                if int(row["rtts"]) != peers * 1024:
+                if int(row["rtts"]) != peers * rounds:
                     raise SystemExit("Incomplete round trips")
                 results[mode, peers] = row
         for peers in PEERS:

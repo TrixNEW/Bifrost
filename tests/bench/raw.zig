@@ -17,7 +17,7 @@ pub fn main(init: std.process.Init) !void {
     const mode = std.meta.stringToEnum(Mode, args[1]) orelse return error.BadMode;
     const count = try std.fmt.parseInt(u16, args[2], 10);
     const rounds = try std.fmt.parseInt(u32, args[3], 10);
-    if (count == 0 or count > 500 or rounds == 0 or rounds > 1_000_000 / @as(u32, count)) return error.BadSize;
+    if (count == 0 or count > 1000 or rounds == 0 or rounds > 1_000_000 / @as(u32, count)) return error.BadSize;
     var counter: Counter = .{ .child = init.gpa, .fail_at = std.math.maxInt(usize) };
     var bench: Bench = .{
         .io = init.io,

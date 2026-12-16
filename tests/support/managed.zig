@@ -48,7 +48,6 @@ pub const Player = struct {
     pool: *bedwire.BufferPool,
     session: bedwire.Session,
     key: Ecdsa.KeyPair,
-    current: ?[]u8 = null,
     timeout_ms: i64 = 5_000,
     game_packets: std.ArrayList([]u8) = .empty,
     kinds: std.ArrayList(protocol.PacketKind) = .empty,
@@ -90,7 +89,6 @@ pub const Player = struct {
         self.connection.destroy();
         self.pool.deinit();
         gpa.destroy(self.pool);
-        if (self.current) |frame| gpa.free(frame);
         for (self.game_packets.items) |packet| gpa.free(packet);
         self.game_packets.deinit(gpa);
         self.kinds.deinit(gpa);
@@ -175,8 +173,8 @@ pub const Player = struct {
     }
 
     pub fn receive(self: *Player) !bedwire.Session.Packets {
-        const frame = try self.awaitFrame();
-        return self.session.ingest(frame);
+        const message = (try net.receive(self.connection, self.timeout_ms)) orelse return error.NoMessage;
+        return self.session.ingest(message.data);
     }
 
     pub fn echo(self: *Player, payload: []const u8) !void {
@@ -294,14 +292,6 @@ pub const Player = struct {
             if (std.mem.endsWith(u8, payload, suffix)) count += 1;
         }
         return count;
-    }
-
-    fn awaitFrame(self: *Player) ![]const u8 {
-        if (self.current) |frame| gpa.free(frame);
-        self.current = null;
-        const message = (try net.receive(self.connection, self.timeout_ms)) orelse return error.NoMessage;
-        self.current = try gpa.dupe(u8, message.data);
-        return self.current.?;
     }
 
     pub fn awaitClosed(self: *Player) !void {

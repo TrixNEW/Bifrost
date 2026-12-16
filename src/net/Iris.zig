@@ -295,6 +295,26 @@ pub const Channel = struct {
     }
 };
 
+test "Iris TLS and NetherNet load separate credentials in one process" {
+    if (!supported) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const ca = try iris.tls.devcert.Authority.init(gpa, "iris test ca");
+    defer ca.deinit(gpa);
+    const client = try ca.issue(gpa, .{ .subject = "CN=client" });
+    defer client.deinit(gpa);
+    const tls = try iris.tls.Context.create(gpa, .{
+        .role = .client,
+        .ca_pem = ca.pem.cert,
+        .cert_pem = client.cert,
+        .key_pem = client.key,
+        .authorization = .{ .any_verified = true },
+    });
+    defer tls.release();
+    const peer = try @import("nethernet").Peer.create(gpa, std.testing.io, .{});
+    defer peer.destroy();
+    try peer.offer();
+}
+
 test "Iris backend proofs bind both nonces, the pinned key and probe status" {
     const key = Ecdsa.KeyPair.generate(std.testing.io);
     const other = Ecdsa.KeyPair.generate(std.testing.io);

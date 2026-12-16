@@ -23,12 +23,18 @@ const Context = struct {
 
     // libdatachannel is a shared library, so anything that runs needs to find it
     fn native(self: Context, run: *std.Build.Step.Run) void {
+        if (self.rtc() != null) return;
         const b = self.b;
         switch (self.target.result.os.tag) {
             .windows => run.setEnvironmentVariable("PATH", b.fmt("{s};{s}", .{ b.pathJoin(&.{ self.native_prefix, "bin" }), b.graph.environ_map.get("PATH") orelse "" })),
             .linux => run.setEnvironmentVariable("LD_LIBRARY_PATH", b.pathJoin(&.{ self.native_prefix, "lib" })),
             else => {},
         }
+    }
+
+    fn rtc(self: Context) ?*std.Build.Module {
+        const module_rtc = self.nethernet.import_table.get("rtc") orelse return null;
+        return if (module_rtc.import_table.contains("mbedtls")) module_rtc else null;
     }
 };
 
@@ -65,7 +71,10 @@ pub fn build(b: *std.Build) void {
         .sanitize_thread = b.option(bool, "sanitize-thread", "Instrument Bifrost and nethernet with TSan, see tools/tsan.sh") orelse false,
         .libdeflate = b.option(bool, "libdeflate", "Compress managed sessions with libdeflate instead of std's flate") orelse true,
     };
-    ctx.nethernet = b.dependency("nethernet", .{ .target = ctx.target, .optimize = ctx.optimize, .@"native-prefix" = ctx.native_prefix, .@"sanitize-thread" = ctx.sanitize_thread }).module("nethernet");
+    const local = b.option(bool, "local-nethernet", "Use the sibling nethernet-zig checkout") orelse false;
+    const net_args = .{ .target = ctx.target, .optimize = ctx.optimize, .@"native-prefix" = ctx.native_prefix, .@"sanitize-thread" = ctx.sanitize_thread };
+    const nethernet = b.lazyDependency(if (local) "nethernet_local" else "nethernet", net_args) orelse return;
+    ctx.nethernet = nethernet.module("nethernet");
     ctx.bedwire = b.dependency("bedwire", .{ .target = ctx.target, .optimize = ctx.optimize, .libdeflate = ctx.libdeflate }).module("bedwire");
     ctx.protocol = ctx.dependency("bedrock_protocol", "bedrock_protocol");
     ctx.zio = ctx.dependency("zio", "zio");
@@ -84,9 +93,10 @@ pub fn build(b: *std.Build) void {
     if (ctx.target.result.os.tag == .linux) {
         const iris = b.lazyDependency("iris", .{ .target = ctx.target, .optimize = ctx.optimize, .@"sanitize-thread" = ctx.sanitize_thread }) orelse return;
         const transport = iris.module("iris");
-        // Link Iris's TLS objects directly and privately. libdatachannel exports
-        // Mbed TLS symbols with a different ABI and can satisfy lazy archive references.
+        // Visibility alone only isolates shared libraries. rtc-zig and Iris
+        // statically link Mbed TLS with different ABIs and allocators.
         const crypto = transport.link_objects.pop().?.other_step.root_module;
+        if (ctx.rtc()) |rtc| isolateIrisTls(ctx, iris, rtc, crypto);
         for (crypto.link_objects.items) |obj| {
             const sources = obj.c_source_files;
             sources.flags = std.mem.concat(b.allocator, []const u8, &.{ sources.flags, &.{"-fvisibility=hidden"} }) catch @panic("OOM");
@@ -113,6 +123,34 @@ pub fn build(b: *std.Build) void {
     addBench(ctx, plugin.packet_filter);
 }
 
+fn isolateIrisTls(ctx: Context, iris: *std.Build.Dependency, rtc: *std.Build.Module, crypto: *std.Build.Module) void {
+    const b = ctx.b;
+    const symbols = b.addSystemCommand(&.{"sh"});
+    symbols.addFileArg(b.path("tools/iris-symbols.sh"));
+    const config = symbols.addOutputFileArg("iris_mbedtls_private.h");
+    for (rtc.link_objects.items) |obj| if (obj == .other_step) {
+        symbols.addFileArg(obj.other_step.getEmittedBin());
+    };
+
+    const define = "\"iris_mbedtls_private.h\"";
+    crypto.addIncludePath(config.dirname());
+    for (crypto.c_macros.items) |*item| {
+        if (!std.mem.startsWith(u8, item.*, "-DMBEDTLS_CONFIG_FILE=")) continue;
+        item.* = "-DMBEDTLS_CONFIG_FILE=" ++ define;
+        break;
+    } else @panic("Iris is missing its Mbed TLS configuration");
+    const translate = b.addTranslateC(.{
+        .root_source_file = iris.path("src/tls/mbedtls.h"),
+        .target = ctx.target,
+        .optimize = ctx.optimize,
+    });
+    translate.addIncludePath(iris.builder.dependency("mbedtls", .{}).path("include"));
+    translate.addIncludePath(iris.path("src/tls"));
+    translate.addIncludePath(config.dirname());
+    translate.defineCMacro("MBEDTLS_CONFIG_FILE", define);
+    iris.module("iris").addImport("mbedtls", translate.createModule());
+}
+
 fn addTracy(ctx: Context) void {
     const b = ctx.b;
     const enabled = b.option(bool, "tracy", "Build with Tracy profiler zones") orelse false;
@@ -137,7 +175,7 @@ fn addProxy(ctx: Context) void {
     }) });
     exe.root_module.addAnonymousImport("default_config", .{ .root_source_file = b.path("config/bifrost.toml") });
     b.installArtifact(exe);
-    if (ctx.target.result.os.tag == .windows) b.getInstallStep().dependOn(&b.addInstallFileWithDir(.{ .cwd_relative = b.pathJoin(&.{ ctx.native_prefix, "bin", "libdatachannel.dll" }) }, .bin, "libdatachannel.dll").step);
+    if (ctx.target.result.os.tag == .windows and ctx.rtc() == null) b.getInstallStep().dependOn(&b.addInstallFileWithDir(.{ .cwd_relative = b.pathJoin(&.{ ctx.native_prefix, "bin", "libdatachannel.dll" }) }, .bin, "libdatachannel.dll").step);
 
     const run_cmd = b.addRunArtifact(exe);
     ctx.native(run_cmd);

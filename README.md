@@ -29,6 +29,17 @@ powershell -ExecutionPolicy Bypass -File tools/setup-native.ps1
 zig build -Doptimize=ReleaseSafe
 ```
 
+### Testing the native RTC transport
+
+Check out the matching `nethernet-zig` and `rtc-zig` branches alongside Bifrost. With Zig 0.17.0, run the following from Bifrost.
+
+```sh
+zig build test -Dlocal-nethernet=true
+zig build -Dlocal-nethernet=true -Doptimize=ReleaseSafe
+```
+
+This build skips the libdatachannel setup and runtime library. On Linux, `sh`, `nm` and `awk` generate private names for Iris TLS symbols that would collide with the RTC stack. This keeps the two Mbed TLS configurations separate. Existing release builds use the pinned NetherNet dependency by default. Real Bedrock and Microsoft relay verification is still required before rollout.
+
 ## Running
 
 ```bash

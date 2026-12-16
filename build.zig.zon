@@ -9,6 +9,7 @@
             .hash = "iris-0.1.0-3KuOH8pDAwC09_S2ua_9_9YjSEwbcKJM08spcPSBTO0c",
             .lazy = true,
         },
+        .nethernet_local = .{ .path = "../nethernet-zig", .lazy = true },
         .nethernet = .{
             .url = "git+https://github.com/Bedrock-Phanatics/nethernet-zig#020549931f396f1fd4055bd46a293a5d28d32eb4",
             .hash = "nethernet-1.14.0-dprTqMyPDgAH7KfU5_Qu3GpmS3FoC3_TP8visrIyhHVF",

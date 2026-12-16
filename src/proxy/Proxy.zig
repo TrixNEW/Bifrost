@@ -438,8 +438,15 @@ pub fn run(self: *Proxy) void {
 
 // Players hear why and their last packets get through, a dead peer can't hold this up for long
 fn drain(self: *Proxy) void {
+    var buffer: [Config.max_notice_len + 16]u8 = undefined;
+    const notice = if (self.config.shutdownNotice()) |id|
+        Managed.encodeTyped(&buffer, .{ .script_message = .{ .message_id = id, .message_value = "" } }) catch unreachable
+    else
+        null;
     for (self.links.values()) |link| {
         link.ending("proxy shutting down", null);
+        // Ahead of the disconnect on the same stream, so the backend can tell a restart from the player leaving
+        if (notice) |bytes| _ = link.sendPacket(.backend, bytes);
         _ = link.disconnect("Proxy shutting down");
     }
     const deadline_ms = clock.ms(self.io) + Peer.drain_timeout_ms;

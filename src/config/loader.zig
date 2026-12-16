@@ -97,6 +97,8 @@ pub fn parse(gpa: std.mem.Allocator, source: []const u8, diag: *Diagnostic) Erro
         if (config.proxyKeyFile() == null)
             return fail(diag, .{ .section = "session", .name = "proxy_key_file" }, "is required when mode = \"managed\"", .{});
     }
+    if (config.shutdownNotice() != null and config.session_mode != .managed)
+        return fail(diag, .{ .section = "session", .name = "shutdown_notice" }, "needs mode = \"managed\"", .{});
     if (config.usesIris()) for (config.backends(), 0..) |*backend, i| {
         if (backend.transport != .nethernet and config.session_mode != .managed)
             return fail(diag, .{ .section = "backend", .index = i, .name = "transport" }, "Iris requires managed sessions", .{});
@@ -447,6 +449,9 @@ fn readSession(config: *Config, section: *const toml.Table, diag: *Diagnostic) E
         } else if (eql(key.name.?, "proxy_key_file")) {
             config.setProxyKeyFile(try string(diag, key, value)) catch
                 return fail(diag, key, "must be 1 to {d} bytes", .{Config.max_path_len});
+        } else if (eql(key.name.?, "shutdown_notice")) {
+            config.setShutdownNotice(try string(diag, key, value)) catch
+                return fail(diag, key, "must be 1 to {d} printable ASCII bytes", .{Config.max_notice_len});
         } else return fail(diag, key, "unknown key", .{});
     }
 }
@@ -885,6 +890,13 @@ test "session section selects managed mode" {
     try expectInvalid("[session]\nmode = \"mixed\"\n" ++ backend, "session.mode: expected \"passthrough\" or \"managed\", got \"mixed\"");
     try expectInvalid("[session]\nmode = \"managed\"\nproxy_key_file = \"k\"\n" ++ backend, "session.mode: \"managed\" needs [auth] mode = \"verify\"");
     try expectInvalid(verify ++ "[session]\nmode = \"managed\"\n" ++ backend, "session.proxy_key_file: is required when mode = \"managed\"");
+
+    const notified = try parse(std.testing.allocator, verify ++ "[session]\nmode = \"managed\"\nproxy_key_file = \"proxy.key\"\nshutdown_notice = \"suko:shutdown\"\n" ++ backend, &diag);
+    try std.testing.expectEqualStrings("suko:shutdown", notified.shutdownNotice().?);
+    try std.testing.expectEqual(@as(?[]const u8, null), config.shutdownNotice());
+    try expectInvalid("[session]\nshutdown_notice = \"suko:shutdown\"\n" ++ backend, "session.shutdown_notice: needs mode = \"managed\"");
+    try expectInvalid("[session]\nshutdown_notice = \"a b\"\n" ++ backend, "session.shutdown_notice: must be 1 to 64 printable ASCII bytes");
+    try expectInvalid("[session]\nshutdown_notice = \"\"\n" ++ backend, "session.shutdown_notice: must be 1 to 64 printable ASCII bytes");
 }
 
 test "transfer section sets the timeouts" {

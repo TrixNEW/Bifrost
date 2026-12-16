@@ -31,6 +31,8 @@ refresh_hours = 12
 [session]
 mode = "managed"
 proxy_key_file = "bifrost-proxy.key"
+# Tells backends a restart is not the player leaving; clients must not be able to send this id
+shutdown_notice = "suko:shutdown"
 
 [nethernet]
 backend_ice = "private"

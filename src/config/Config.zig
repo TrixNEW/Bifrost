@@ -11,6 +11,7 @@ const Config = @This();
 pub const max_backends = 64;
 pub const max_workers = 64;
 pub const max_motd_len = 256;
+pub const max_notice_len = 64;
 pub const max_ice_servers = 4;
 pub const max_ice_url_len = 255;
 pub const max_advertise_addresses = nethernet.advertise.maximum_addresses;
@@ -66,6 +67,8 @@ proxy_key_file_storage: [max_path_len]u8 = undefined,
 proxy_key_file_len: usize = 0,
 motd_storage: [max_motd_len]u8 = undefined,
 motd_len: usize = 0,
+shutdown_notice_storage: [max_notice_len]u8 = undefined,
+shutdown_notice_len: usize = 0,
 backend_storage: [max_backends]Backend = undefined,
 backend_count: usize = 0,
 join_storage: [max_backends]Backend.Id = undefined,
@@ -226,6 +229,18 @@ pub fn setMotd(self: *Config, value: []const u8) error{InvalidMotd}!void {
     if (value.len == 0 or value.len > max_motd_len or !std.unicode.utf8ValidateSlice(value)) return error.InvalidMotd;
     @memcpy(self.motd_storage[0..value.len], value);
     self.motd_len = value.len;
+}
+
+/// The script message id sent to each managed player's backend right before a proxy shutdown disconnects them.
+pub fn shutdownNotice(self: *const Config) ?[]const u8 {
+    return if (self.shutdown_notice_len == 0) null else self.shutdown_notice_storage[0..self.shutdown_notice_len];
+}
+
+pub fn setShutdownNotice(self: *Config, value: []const u8) error{InvalidNotice}!void {
+    if (value.len == 0 or value.len > max_notice_len) return error.InvalidNotice;
+    for (value) |byte| if (byte <= ' ' or byte >= 0x7f) return error.InvalidNotice;
+    @memcpy(self.shutdown_notice_storage[0..value.len], value);
+    self.shutdown_notice_len = value.len;
 }
 
 pub fn pluginsDir(self: *const Config) []const u8 {

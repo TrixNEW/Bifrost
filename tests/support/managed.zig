@@ -323,6 +323,7 @@ pub const Backend = struct {
     admitted: std.atomic.Value(u32) = .init(0),
     chunk_requests: std.atomic.Value(u32) = .init(0),
     script_messages: std.atomic.Value(u32) = .init(0),
+    shutdown_notices: std.atomic.Value(u32) = .init(0),
     requested_max_radius: std.atomic.Value(u32) = .init(0),
     requested_radius: std.atomic.Value(i32) = .init(0),
     spawns: std.atomic.Value(u32) = .init(0),
@@ -680,6 +681,10 @@ pub const Backend = struct {
             .virtual_container_close => _ = self.virtual_closes.fetchAdd(1, .release),
             .script_message => {
                 const script = (try protocol.Current.decodeBorrowed(packet.bytes, .{})).value.typed.script_message;
+                if (std.mem.eql(u8, script.message_id, "suko:shutdown")) {
+                    _ = self.shutdown_notices.fetchAdd(1, .release);
+                    continue;
+                }
                 try std.testing.expectEqualStrings("suko:staff_rank", script.message_id);
                 try std.testing.expectEqualStrings("Moderator", script.message_value);
                 _ = self.script_messages.fetchAdd(1, .release);

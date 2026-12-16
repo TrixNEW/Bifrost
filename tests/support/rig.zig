@@ -37,6 +37,7 @@ pub const Rig = struct {
         health: bool = false,
         max_transfers: u32 = 64,
         slow_player_timeout_ms: u32 = 5_000,
+        shutdown_notice: ?[]const u8 = null,
     };
 
     pub fn start(self: *Rig, options: Options) !void {
@@ -54,6 +55,7 @@ pub const Rig = struct {
         proxy_config.content_policy = options.content_policy;
         proxy_config.max_transfers = options.max_transfers;
         proxy_config.slow_player_timeout_ms = options.slow_player_timeout_ms;
+        if (options.shutdown_notice) |id| try proxy_config.setShutdownNotice(id);
         if (options.b_name != null or options.target_address != null) {
             const address = options.target_address orelse proxy_config.backend_storage[1].address;
             proxy_config.backend_storage[1] = try .initAddress(options.b_name, address);

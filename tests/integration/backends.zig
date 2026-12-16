@@ -571,3 +571,15 @@ test "stopping mid-retry cancels the retry dial" {
     try std.testing.expectEqual(@as(u64, 1), running.stats().links_closed);
     try player.awaitClosed();
 }
+
+test "a shutdown tells each player's backend before it disconnects them, and only when configured" {
+    for ([_]?[]const u8{ "suko:shutdown", null }) |notice| {
+        var rig: Rig = undefined;
+        try rig.start(.{ .shutdown_notice = notice });
+        defer rig.deinit();
+        rig.running.stop();
+        if (notice == null) {
+            try std.testing.expectEqual(@as(u32, 0), rig.a.shutdown_notices.load(.acquire));
+        } else try fixtures.waitFor(io, &rig.a.shutdown_notices, 1);
+    }
+}

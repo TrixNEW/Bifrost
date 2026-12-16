@@ -92,6 +92,10 @@ refresh_hours = 12
 # in production, see docs/setup.md
 mode = "passthrough"
 # proxy_key_file = "bifrost-proxy.key"
+# Managed only. A script message id sent to each player's backend right before a shutdown disconnects them, so a
+# backend plugin can tell a proxy restart from a player leaving. Pick an id your plugins keep clients from sending,
+# e.g. "suko:shutdown" with Atlas and Heimdall
+# shutdown_notice = "suko:shutdown"
 
 [transfer]
 phase_timeout_ms = 5000

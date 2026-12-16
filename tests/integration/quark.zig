@@ -112,23 +112,25 @@ test "Quark movement and attack latency with chunk traffic" {
     };
     config.bind = .{ .ip4 = .loopback(0) };
     config.joinAll();
+    config.metrics_bind = null;
     config.private_backend_ice = true;
     try config.setIceBind("127.0.0.1");
     const key = try bifrost.loadProxyKey(io, config.proxyKeyFile() orelse return error.MissingQuarkProxyKey);
     var keys = try managed.keySet();
     defer keys.deinit();
-    var running: fixtures.Running = undefined;
+    var running: fixtures.RunningWorkers = undefined;
     var counting: @import("../support/FailOnce.zig") = .{ .child = gpa, .fail_at = std.math.maxInt(usize) };
-    try running.startWith(io, counting.allocator(), config, .{ .auth = .{ .verify = &keys }, .proxy_key = key });
+    try running.startWith(io, counting.allocator(), config, .{ .identity = fixtures.identity(io), .auth = .{ .verify = &keys }, .proxy_key = key, .verify_signaling = true });
     defer running.deinit();
     const baseline = counting.allocations();
     errdefer {
-        const signaling = running.listener.metrics();
+        const signaling = running.workers.listener.?.metrics();
         std.debug.print("Signaling joins={d} accepted={d} active={d}\n", .{ signaling.joins, signaling.accepted, signaling.active_negotiations });
         for (std.enums.values(bifrost.Listener.Rejection), signaling.rejections.values) |reason, amount| {
             if (amount != 0) std.debug.print("Signaling rejected {t}={d}\n", .{ reason, amount });
         }
-        const stats = running.proxy.stats.snapshot();
+        const stats = running.workers.totals();
+        std.debug.print("Timeouts login={d} packs={d} join={d}, throttled={d} slow={d} rejected={d}\n", .{ stats.login_timeouts, stats.resource_pack_timeouts, stats.join_timeouts, stats.logins_throttled, stats.slow_players, stats.sessions_rejected });
         std.debug.print("Backlog pauses={d}, backend failures={d}, dropped unreliable={d}\n", .{ stats.backlog_pauses, stats.backend_failures, stats.unreliable_dropped });
     }
     const count = if (std.c.getenv("BIFROST_PLAYERS")) |value| try std.fmt.parseInt(usize, std.mem.span(value), 10) else @as(usize, @import("test_options").quark_players);
@@ -150,9 +152,11 @@ test "Quark movement and attack latency with chunk traffic" {
         for (tasks[0..started]) |*task| task.cancel(io) catch {};
     }
     for (tasks, 0..) |*task, i| {
-        if (i != 0) try io.sleep(.fromMilliseconds(join_ms), .awake);
+        const due = begin.addDuration(.fromMilliseconds(@intCast(i * join_ms)));
+        const delay = std.Io.Clock.awake.now(io).durationTo(due);
+        if (delay.nanoseconds > 0) try io.sleep(delay, .awake);
         if (start.failed.load(.acquire)) break;
-        task.* = try io.concurrent(measure, .{ running.address(), @as(u16, @intCast(i + 2)), moves[i * 200 ..][0..200], attacks[i * 200 ..][0..200], &start });
+        task.* = try io.concurrent(measure, .{ due, running.address(), @as(u16, @intCast(i + 2)), moves[i * 200 ..][0..200], attacks[i * 200 ..][0..200], &start });
         started += 1;
     }
     while (started != 0) {
@@ -160,17 +164,20 @@ test "Quark movement and attack latency with chunk traffic" {
         try tasks[started].await(io);
     }
     if (start.failed.load(.acquire)) return error.BenchmarkIncomplete;
+    std.debug.print("All players ready ms={d}\n", .{begin.durationTo(start.begin).toMilliseconds()});
     const active = start.begin.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds();
-    running.stop();
-    const wait = running.proxy.scheduler.queue_wait;
-    std.debug.print("Queue wait us total={d} log2 buckets={any}\n", .{ wait.sum_us, wait.counts });
-    if (@import("builtin").os.tag == .linux) {
-        if (running.proxy.scheduler.iris) |iris| {
-            const metrics = iris.loop.getStats();
-            std.debug.print("Iris polls={d} wakeups={d} blocked={d} buffers={d}\n", .{ metrics.polls, metrics.wakeups, metrics.send_would_block, metrics.buffer_bytes });
+    try running.stop();
+    for (running.workers.proxies, 0..) |proxy, worker| {
+        const wait = proxy.scheduler.queue_wait;
+        std.debug.print("Worker {d} queue wait us total={d} log2 buckets={any}\n", .{ worker, wait.sum_us, wait.counts });
+        if (@import("builtin").os.tag == .linux) {
+            if (proxy.scheduler.iris) |iris| {
+                const metrics = iris.loop.getStats();
+                std.debug.print("Iris polls={d} wakeups={d} blocked={d} buffers={d}\n", .{ metrics.polls, metrics.wakeups, metrics.send_would_block, metrics.buffer_bytes });
+            }
         }
     }
-    const stats = running.proxy.stats.snapshot();
+    const stats = running.totals();
     std.debug.print("Proxy allocations {d}, bytes sent to players {d}, to backends {d}\n", .{ counting.allocations() - baseline, stats.bytes_to_player, stats.bytes_to_backend });
     std.debug.print("Active ms={d}, backlog pauses={d}, backend failures={d}, dropped unreliable={d}\n", .{ active, stats.backlog_pauses, stats.backend_failures, stats.unreliable_dropped });
     const elapsed = begin.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds();
@@ -188,27 +195,50 @@ const Start = struct {
     begin: std.Io.Timestamp = undefined,
 };
 
-fn measure(address: std.Io.net.IpAddress, seed: u16, moves: *[200]u64, attacks: *[200]u64, start_gate: *Start) anyerror!void {
-    measurePlayer(address, seed, moves, attacks, start_gate) catch |err| {
+fn measure(due: std.Io.Timestamp, address: std.Io.net.IpAddress, seed: u16, moves: *[200]u64, attacks: *[200]u64, start_gate: *Start) anyerror!void {
+    measurePlayer(due, address, seed, moves, attacks, start_gate) catch |err| {
         if (!start_gate.failed.swap(true, .acq_rel)) std.debug.print("Player {d} failed {t}, waiting {d}\n", .{ seed, err, start_gate.remaining.load(.acquire) });
         start_gate.ready.set(io);
         return err;
     };
 }
 
-fn measurePlayer(address: std.Io.net.IpAddress, seed: u16, moves: *[200]u64, attacks: *[200]u64, start_gate: *Start) !void {
+fn measurePlayer(due: std.Io.Timestamp, address: std.Io.net.IpAddress, seed: u16, moves: *[200]u64, attacks: *[200]u64, start_gate: *Start) !void {
+    const dial = std.Io.Clock.awake.now(io);
     const player = try Player.connectWithLimits(io, address, seed, bifrost.Managed.limits);
+    const connected = std.Io.Clock.awake.now(io);
     defer player.destroy();
     var name: [16]u8 = undefined;
     var xuid: [16]u8 = undefined;
-    const spawn = try joinPosition(player, .fixture_signed, try std.fmt.bufPrint(&name, "Iris{d}", .{seed}), try std.fmt.bufPrint(&xuid, "2535400000000{d:0>3}", .{seed}));
+    var game_start: std.Io.Timestamp = undefined;
+    const spawn = try joinPosition(player, .fixture_signed, try std.fmt.bufPrint(&name, "Iris{d}", .{seed}), try std.fmt.bufPrint(&xuid, "2535400000000{d:0>3}", .{seed}), &game_start);
+    const spawned = std.Io.Clock.awake.now(io);
     const target = (try waitFor(player, .network_stack_latency)).creation_time;
+    const ready = std.Io.Clock.awake.now(io);
     if (target == 0 or target > std.math.maxInt(u32)) return error.ExpectedBenchmarkTarget;
     if (start_gate.remaining.fetchSub(1, .acq_rel) == 1) {
         start_gate.begin = std.Io.Clock.awake.now(io);
         start_gate.ready.set(io);
     } else {
-        try start_gate.ready.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(90), .clock = .awake } });
+        // Keep consuming spawn traffic and answering stack pings while later clients join.
+        const deadline = std.Io.Clock.awake.now(io).addDuration(.fromSeconds(90));
+        const saved = player.timeout_ms;
+        defer player.timeout_ms = saved;
+        player.timeout_ms = 10;
+        while (!start_gate.ready.isSet()) {
+            if (std.Io.Clock.awake.now(io).durationTo(deadline).nanoseconds <= 0) return error.Timeout;
+            var packets = player.receive() catch |err| switch (err) {
+                error.NoMessage => continue,
+                else => return err,
+            };
+            defer packets.deinit();
+            while (packets.next()) |packet| switch (protocol.registry.packetKind(packet.id) orelse continue) {
+                .disconnect => return error.QuarkDisconnected,
+                .network_stack_latency => if (try latencyMarker(player, packet.bytes) != null) return error.UnexpectedBenchmarkMarker,
+                .virtual_container_open => return error.UnexpectedInventory,
+                else => {},
+            };
+        }
     }
     if (start_gate.failed.load(.acquire)) return error.BenchmarkIncomplete;
     var inventory = false;
@@ -266,7 +296,10 @@ fn measurePlayer(address: std.Io.net.IpAddress, seed: u16, moves: *[200]u64, att
             var packets = try player.receive();
             defer packets.deinit();
             const elapsed: u64 = @intCast(start.durationTo(std.Io.Clock.awake.now(io)).nanoseconds);
-            if (elapsed > 5 * std.time.ns_per_s) return error.BenchmarkTimedOut;
+            if (elapsed > 5 * std.time.ns_per_s) {
+                std.debug.print("Player {d} tick {d} elapsed ms={d} move_ns={d} attack_ns={d} before decode\n", .{ seed, tick, elapsed / std.time.ns_per_ms, move.*, attack.* });
+                return error.BenchmarkTimedOut;
+            }
             while (packets.next()) |packet| switch (protocol.registry.packetKind(packet.id) orelse continue) {
                 .disconnect => return error.QuarkDisconnected,
                 .level_chunk => {
@@ -302,6 +335,16 @@ fn measurePlayer(address: std.Io.net.IpAddress, seed: u16, moves: *[200]u64, att
     }
     if (!inventory) return error.MissingInventory;
     if (chunks == 0) return error.NoChunkTraffic;
+    std.debug.print("Player {d} us launch={d} dial={d} login={d} spawn={d} target={d} first_move={d} first_attack={d}\n", .{
+        seed,
+        due.durationTo(dial).toMicroseconds(),
+        dial.durationTo(connected).toMicroseconds(),
+        connected.durationTo(game_start).toMicroseconds(),
+        game_start.durationTo(spawned).toMicroseconds(),
+        spawned.durationTo(ready).toMicroseconds(),
+        moves[0] / 1000,
+        attacks[0] / 1000,
+    });
     std.debug.print("Player {d}: {d} samples in {d} ms, {d} chunks ({d} decoded bytes)\n", .{ seed, moves.len, begin.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds(), chunks, chunk_bytes });
 }
 
@@ -403,10 +446,10 @@ fn takeFromVirtual(player: *Player, open: protocol.packets.virtual_container_ope
 const Login = enum { fixture_signed, self_signed };
 
 fn join(player: *Player, login: Login) !void {
-    _ = try joinPosition(player, login, "Steve", "2535400000000001");
+    _ = try joinPosition(player, login, "Steve", "2535400000000001", null);
 }
 
-fn joinPosition(player: *Player, login: Login, name: []const u8, xuid: []const u8) !protocol.Vec3f {
+fn joinPosition(player: *Player, login: Login, name: []const u8, xuid: []const u8, game_start: ?*std.Io.Timestamp) !protocol.Vec3f {
     try player.settings(@intCast(protocol.protocol_version));
     const request = switch (login) {
         .fixture_signed => try sample.requestWithClientData(gpa, player.key, player.key, name, xuid, std.Io.Clock.real.now(io).toSeconds(), client_data),
@@ -424,6 +467,7 @@ fn joinPosition(player: *Player, login: Login, name: []const u8, xuid: []const u
     try player.send(&.{try sample.typedPacket(&buffer, .{ .resource_pack_client_response = .{ .response = .{ .resource_pack_stack_finished = "resourcepackstackfinished" } } })});
     try player.session.advance(.waiting_for_start_game);
     const start = try waitFor(player, .start_game);
+    if (game_start) |ts| ts.* = std.Io.Clock.awake.now(io);
     player.runtime_id = start.runtime_id;
     try player.session.advance(.spawn_ready);
     try requestRadius(player, 6);
@@ -473,7 +517,10 @@ fn latencyMarker(player: *Player, bytes: []const u8) !?protocol.packets.network_
 
 fn waitFor(player: *Player, comptime kind: protocol.PacketKind) !@FieldType(protocol.typed.Packet, @tagName(kind)) {
     for (0..512) |_| {
-        var packets = try player.receive();
+        var packets = player.receive() catch |err| {
+            if (err == error.NoMessage) std.debug.print("Timed out awaiting {t}\n", .{kind});
+            return err;
+        };
         defer packets.deinit();
         while (packets.next()) |packet| {
             if (packet.kind == .disconnect) return error.QuarkDisconnected;

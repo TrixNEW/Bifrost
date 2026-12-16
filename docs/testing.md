@@ -56,20 +56,40 @@ zig build stress -Doptimize=ReleaseFast -Dtest-filter='Quark movement' \
   -Dquark-benchmark=/path/to/test/bifrost.toml -Dquark-players=8
 ```
 
+The benchmark starts the configured worker pool, shared admission and backend health checks.
+It verifies signaling and login against test keys. All clients dial from loopback, so the
+configured per-IP limits apply to the whole run. Record those limits with the results.
+For a private loopback fixture offering 25 joins/s, the following settings reproduce the
+old fixture's 64 negotiation slots while making the join rate explicit. Keep these
+settings out of deployed configurations.
+
+```toml
+[nethernet]
+max_negotiations = 64
+max_negotiations_per_ip = 64
+max_joins_per_second = 128
+max_joins_per_second_per_ip = 128
+```
+
 Set the proxy and backend player limits high enough for the requested load. The fixture
 accepts 1 to 500 players. Set `BIFROST_PLAYERS` on the compiled test process to override
 `-Dquark-players` without recompiling. `BIFROST_JOIN_MS` sets the interval between new
-connections (40 ms by default). Each client signs in with its own key and XUID. All wait
-for the last spawn before sending 200 ordered PlayerAuthInput and attack pairs, varying
+connections (40 ms by default). Each launch is scheduled relative to the start of the run.
+Clients sign in with distinct keys and XUIDs, consume incoming traffic and answer stack
+pings while waiting for the last spawn. Each then sends 200 ordered PlayerAuthInput and attack pairs, varying
 the requested chunk radius and performing a checked virtual-container transaction.
 A timeout, missing chunk traffic, failed stack request or missing inventory open fails the run.
 The fixture places a dummy two blocks ahead and cancels its damage. Quark sends markers from PlayerMoveEvent and EntityDamageByEntityEvent. The
 client waits for both before sending the next pair. Percentiles cover send to returned marker
 including client transport, proxy processing, server scheduling and the return trip.
+This is a closed-loop workload. Always report completed pairs per second and active time
+with percentiles because a slow response delays the next input. Each completed player
+also reports launch delay, connection time, login through StartGame, time to spawn,
+time to the target marker and the first two response times in microseconds.
 The elapsed total includes joining and shutdown. Active time starts at the shared barrier
 and includes client teardown. A round trip exceeding five seconds fails the run. The p99.9
 statistic uses nearest rank, so at one player it is the maximum of only 200 samples.
-The test records the time from scheduling a link to servicing it in power-of-two microsecond
+Each worker records the time from scheduling a link to servicing it in power-of-two microsecond
 buckets. This includes join and shutdown work. Iris wakeups count eventfd notifications
 consumed by the proxy. Context switches are reported separately by GNU time.
 

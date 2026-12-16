@@ -294,7 +294,11 @@ pub const RunningWorkers = struct {
     stopped: bool = false,
 
     pub fn start(self: *RunningWorkers, io: std.Io, workers_config: bifrost.Config) !void {
-        const workers = try bifrost.Workers.create(gpa, io, workers_config, .{ .identity = identity(io) });
+        return self.startWith(io, gpa, workers_config, .{ .identity = identity(io) });
+    }
+
+    pub fn startWith(self: *RunningWorkers, io: std.Io, allocator: std.mem.Allocator, workers_config: bifrost.Config, options: bifrost.Workers.Options) !void {
+        const workers = try bifrost.Workers.create(allocator, io, workers_config, options);
         errdefer workers.destroy();
         self.* = .{ .io = io, .workers = workers, .task = try io.concurrent(bifrost.Workers.run, .{workers}) };
     }

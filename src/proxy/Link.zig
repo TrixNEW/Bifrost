@@ -657,6 +657,7 @@ fn pause(self: *Link) void {
 
 // SCTP takes whole messages from the send queue, so on a slow link only the unacknowledged count shows each ack
 fn outstanding(session: *Peer) usize {
+    if (@hasDecl(NetherNet.Connection, "outstandingAmount")) return session.connection.nethernet.outstandingAmount();
     return session.buffered() +| session.connection.nethernet.unackedAmount();
 }
 

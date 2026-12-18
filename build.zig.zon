@@ -11,6 +11,7 @@
         },
         .nethernet_local = .{ .path = "../nethernet-zig", .lazy = true },
         .nethernet = .{
+            .lazy = true,
             .url = "git+https://github.com/Bedrock-Phanatics/nethernet-zig#020549931f396f1fd4055bd46a293a5d28d32eb4",
             .hash = "nethernet-1.14.0-dprTqMyPDgAH7KfU5_Qu3GpmS3FoC3_TP8visrIyhHVF",
         },

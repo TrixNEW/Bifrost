@@ -658,7 +658,8 @@ pub const Backend = struct {
                 try relay(session, carrier, packet.bytes[2 + "relay".len ..]);
                 continue;
             }
-            if (std.mem.endsWith(u8, packet.bytes, "kick")) return carrier.close();
+            // A redirect in this batch must reach the proxy before the disconnect.
+            if (std.mem.endsWith(u8, packet.bytes, "kick")) return carrier.connection.shutdown();
             if (std.mem.endsWith(u8, packet.bytes, "scene")) {
                 try sendScene(connection);
                 continue;

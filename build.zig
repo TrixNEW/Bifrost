@@ -73,7 +73,10 @@ pub fn build(b: *std.Build) void {
     };
     const local = b.option(bool, "local-nethernet", "Use the sibling nethernet-zig checkout") orelse false;
     const net_args = .{ .target = ctx.target, .optimize = ctx.optimize, .@"native-prefix" = ctx.native_prefix, .@"sanitize-thread" = ctx.sanitize_thread };
-    const nethernet = b.lazyDependency(if (local) "nethernet_local" else "nethernet", net_args) orelse return;
+    const nethernet = (if (local)
+        b.lazyDependency("nethernet_local", .{ .target = ctx.target, .optimize = ctx.optimize, .@"sanitize-thread" = ctx.sanitize_thread, .@"local-rtc" = true })
+    else
+        b.lazyDependency("nethernet", net_args)) orelse return;
     ctx.nethernet = nethernet.module("nethernet");
     ctx.bedwire = b.dependency("bedwire", .{ .target = ctx.target, .optimize = ctx.optimize, .libdeflate = ctx.libdeflate }).module("bedwire");
     ctx.protocol = ctx.dependency("bedrock_protocol", "bedrock_protocol");

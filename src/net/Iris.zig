@@ -158,9 +158,12 @@ pub fn connect(self: *Iris, id: Backend.Id, notify: Notify) !*Channel {
 // Health tasks share only immutable credentials with the worker.
 pub fn probe(self: *const Iris, index: usize, timeout: u32) !u32 {
     if (!supported) return error.IrisUnsupported;
-    const loop = try Loop.init(self.gpa, .{ .max_connections = 1, .pooled_buffers = 2 });
+    // Probes only receive a 32-byte challenge and a signed player count.
+    const loop = try Loop.init(self.gpa, .{ .max_connections = 1, .pooled_buffers = 2, .buffer_size = 512 });
     defer loop.deinit();
-    const conn = try loop.connect(self.options(index));
+    var probe_options = self.options(index);
+    probe_options.conn.max_message = 4 + Ecdsa.Signature.der_encoded_length_max;
+    const conn = try loop.connect(probe_options);
     var auth: Auth = .{};
     const end = clock.ms(self.io) + timeout;
     while (true) {

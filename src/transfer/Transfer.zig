@@ -88,8 +88,7 @@ target_spawn: ?Handoff.Target = null,
 target_ids: self_id.Ids = .{},
 target_modes: struct { player: i32, world: i32 } = .{ .player = 0, .world = 0 },
 handoff: ?Handoff = null,
-// When the current handoff step gives up on a silent client: a screen opened over the handoff's
-// fake world may never close, so waiting for one would burn the whole phase timeout.
+// When the current handoff step gives up on a silent client, capped by the transfer's own deadlines
 handoff_deadline_ns: u64 = 0,
 // What the target's StartGame set for the world, sent on its own since that StartGame never reaches the client
 world: Managed.Outbox,
@@ -258,10 +257,9 @@ fn receive(self: *Transfer, host: Host, frame: []const u8) !void {
             // Queued, this would reach the player after the commit and kick them off both backends
             if (kind == .disconnect) return error.BackendRefused;
             if (endsRegistries(kind)) self.seen.world = true;
-            if (kind == .play_status and (try Managed.typed(try Managed.decode(packet.bytes), .play_status)).status == .playerspawn) {
-                self.seen.spawned = true;
-                continue;
-            }
+            // The spawn closes the client's screen: queue it like the terrain, it must reach the
+            // player once the target's change has, or no modern ack for the last step ever comes.
+            if (kind == .play_status and (try Managed.typed(try Managed.decode(packet.bytes), .play_status)).status == .playerspawn) self.seen.spawned = true;
             try self.queue.push(host.gpa, packet.bytes);
             continue;
         }

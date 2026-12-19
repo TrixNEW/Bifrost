@@ -731,10 +731,11 @@ fn relayFromPlayer(self: *Managed, ends: Ends, packets: *bedwire.Packets, frame:
         // when nothing is owed: a late answer to one of our steps must never reach the target.
         const acked: ?Handoff.Ack = if (kind == .server_bound_loading_screen or (kind == .player_action and (self.syncing or self.unacked() != 0)))
             Handoff.isAck(try decode(packet.bytes))
-        else null;
+        else
+            null;
         if (acked) |ack| {
             const consumed = self.consumeAck(ack);
-            if (self.syncing) log.debug("Dimension ack {s} {s}", .{@tagName(ack), if (consumed) "consumed" else "forwarded"});
+            if (self.syncing) log.debug("Dimension ack {s} {s}", .{ @tagName(ack), if (consumed) "consumed" else "forwarded" });
             if (consumed) continue;
         } else if (kind == .virtual_container_close and try self.closedElsewhere(ends, packet.bytes)) {
             continue;
@@ -826,8 +827,6 @@ fn consumeAck(self: *Managed, ack: Handoff.Ack) bool {
             _ = self.dropBackendId(id);
             return false;
         },
-        // Opening the via's screen proves the client saw the detour; its fake world may keep the
-        // close from ever arriving, and the target's real terrain follows anyway.
         .start => |id| {
             if (self.handoff_via_pending) {
                 if (self.handoff_pending_id) |pending| if (id == pending) return self.takeHandoffScreenAck();
@@ -837,8 +836,8 @@ fn consumeAck(self: *Managed, ack: Handoff.Ack) bool {
             return self.syncing or Handoff.allocated(id);
         },
         // A legacy ack names no step. Outside a transfer it answers the current backend; during
-        // one, only the still-pending handoff step can take it, so duplicates and early answers
-        // (whose change the client hasn't even seen yet) die here rather than skip a step forward.
+        // one only the pending step can take it, so duplicates and early answers die here rather
+        // than skip a step forward.
         .legacy => {
             if (!self.syncing) {
                 if (self.unacked_legacy != 0) self.unacked_legacy -= 1;
@@ -911,10 +910,7 @@ fn relayFromBackend(self: *Managed, ends: Ends, packets: *bedwire.Packets, frame
         total += 1;
         const kind = Current.packetKind(packet.id);
         if (self.syncing and kind == .play_status) {
-            if ((try typed(try decode(packet.bytes), .play_status)).status == .playerspawn) {
-                self.target_spawned = true;
-                continue;
-            }
+            if ((try typed(try decode(packet.bytes), .play_status)).status == .playerspawn) self.target_spawned = true;
         }
         if (kind == .transfer and self.redirects(ends, packet.bytes)) continue;
         // A backend shutting down, or sending the player on, doesn't take them with it before the move is decided

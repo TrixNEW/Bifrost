@@ -108,7 +108,12 @@ test "a modern client crosses on screen acks alone, none of them reaching the ta
     try rig.start(.{ .b_content = .{ .position = far } });
     defer rig.deinit();
     rig.player.modern_acks = true;
+    // Like a real client: screens close only once the spawn says the new world loaded, so the
+    // target step settles on the client's answer, never on the fallback
+    rig.player.close_on_spawn = true;
+    const started = std.Io.Clock.awake.now(io);
     try moveTo(&rig, 1, 1);
+    try std.testing.expect(started.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds() < 4_500);
 
     // The detour and the target both settled by their screens, in the ids the proxy allocated
     try std.testing.expectEqual(@as(usize, 2), rig.player.changes.items.len);
@@ -139,7 +144,7 @@ test "mixed ack types settle each handoff step exactly once" {
     var screen: [64]u8 = undefined;
     var action: [64]u8 = undefined;
     const via = rig.player.changes.items[0].loading_screen_id.?;
-    try rig.player.send(&.{try screenAck(&screen, via, true), try legacyAck(&action, rig.player.runtime_id)});
+    try rig.player.send(&.{ try screenAck(&screen, via, true), try legacyAck(&action, rig.player.runtime_id) });
     try pumpFor(rig.player, 300);
     // The legacy twin answered nothing that the close hadn't: still exactly two steps owed one
     try waitForChanges(&rig, 2);
@@ -147,12 +152,12 @@ test "mixed ack types settle each handoff step exactly once" {
     try std.testing.expectEqual(@as(u64, 0), rig.stats().transfers_committed);
 
     const target = rig.player.changes.items[1].loading_screen_id.?;
-    try rig.player.send(&.{try screenAck(&screen, target, true), try legacyAck(&action, rig.player.runtime_id)});
+    try rig.player.send(&.{ try screenAck(&screen, target, true), try legacyAck(&action, rig.player.runtime_id) });
     try rig.waitFor(.transfers_committed, 1);
     try pumpFor(rig.player, 300);
     // Duplicates left over from either step can't add a third change
     var late: [64]u8 = undefined;
-    try rig.player.send(&.{try screenAck(&screen, via, true), try screenAck(&late, target, true), try legacyAck(&action, rig.player.runtime_id)});
+    try rig.player.send(&.{ try screenAck(&screen, via, true), try screenAck(&late, target, true), try legacyAck(&action, rig.player.runtime_id) });
     try pumpFor(rig.player, 300);
     try std.testing.expectEqual(@as(usize, 2), rig.player.changes.items.len);
     try std.testing.expectEqual(@as(u64, 1), rig.stats().transfers_committed);
@@ -171,7 +176,7 @@ test "acks delayed past the switch stay off the target" {
     const via = rig.player.changes.items[0].loading_screen_id.?;
     const target = rig.player.changes.items[1].loading_screen_id.?;
     // The client's screens closed late, after the switch committed
-    try rig.player.send(&.{try screenAck(&screen, via, false), try screenAck(&action, target, true), try legacyAck(&late, rig.player.runtime_id)});
+    try rig.player.send(&.{ try screenAck(&screen, via, false), try screenAck(&action, target, true), try legacyAck(&late, rig.player.runtime_id) });
     try pumpFor(rig.player, 300);
     try std.testing.expectEqual(@as(u32, 0), rig.b.loading_acks.load(.acquire));
     try std.testing.expectEqual(@as(u64, 1), rig.stats().transfers_committed);

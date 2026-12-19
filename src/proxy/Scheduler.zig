@@ -16,7 +16,7 @@ pub fn signal(self: *Scheduler) void {
 
 pub fn wait(self: *Scheduler, timeout_ms: u64) error{Canceled}!void {
     if (self.iris) |iris| {
-        iris.poll(if (self.hasReady()) 0 else timeout_ms);
+        try iris.poll(if (self.hasReady()) 0 else timeout_ms);
         return std.Io.checkCancel(self.io);
     }
     self.wake.waitTimeout(self.io, .{ .duration = .{ .raw = .fromMilliseconds(@intCast(timeout_ms)), .clock = .awake } }) catch |err| switch (err) {

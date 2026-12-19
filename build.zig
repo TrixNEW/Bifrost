@@ -87,6 +87,7 @@ pub fn build(b: *std.Build) void {
         .optimize = ctx.optimize,
         .imports = &.{
             .{ .name = "nethernet", .module = ctx.nethernet },
+            .{ .name = "zio", .module = ctx.zio },
             .{ .name = "toml", .module = ctx.dependency("toml", "toml") },
             .{ .name = "bedwire", .module = ctx.bedwire },
             .{ .name = "bedrock_protocol", .module = ctx.protocol },
@@ -350,20 +351,17 @@ fn addBench(ctx: Context, packet_filter: *std.Build.Step.Compile) void {
         .{ .name = "bedwire", .module = ctx.bedwire },
         .{ .name = "bedrock_protocol", .module = ctx.protocol },
         .{ .name = "bench_options", .module = options.createModule() },
+        .{ .name = "zio", .module = ctx.zio },
         .{ .name = "sample", .module = ctx.module("tests/support/sample.zig", &.{ .{ .name = "bedwire", .module = ctx.bedwire }, .{ .name = "bedrock_protocol", .module = ctx.protocol } }) },
         .{ .name = "net", .module = ctx.module("tests/support/net.zig", &.{.{ .name = "nethernet", .module = ctx.nethernet }}) },
     };
     // The driver keeps the default scheduler so only the proxy under test changes
-    const driver = benchExe(ctx, "bifrost-bench", imports, ctx.zio);
+    const driver = benchExe(ctx, "bifrost-bench", imports, "pinned");
     const bench_tests = b.addTest(.{ .root_module = driver.root_module, .filters = &.{ "benchmark process usage", "handle benchmark", "relay benchmark", "queue designs" } });
     const run_bench_tests = b.addRunArtifact(bench_tests);
     ctx.native(run_bench_tests);
     b.step("bench-test", "Check benchmark counters and resource cleanup").dependOn(&run_bench_tests.step);
-    const proxy = benchExe(ctx, "bifrost-bench-proxy", imports, b.dependency("zio", .{
-        .target = ctx.target,
-        .optimize = ctx.optimize,
-        .scheduling = scheduling,
-    }).module("zio"));
+    const proxy = benchExe(ctx, "bifrost-bench-proxy", imports, @tagName(scheduling));
     const compile = b.step("bench-build", "Build the benchmark driver and proxy");
     compile.dependOn(&b.addInstallArtifact(driver, .{}).step);
     compile.dependOn(&b.addInstallArtifact(proxy, .{}).step);
@@ -375,8 +373,10 @@ fn addBench(ctx: Context, packet_filter: *std.Build.Step.Compile) void {
     b.step("bench", "Run the proxy benchmarks (use -Doptimize=ReleaseFast)").dependOn(&run.step);
 }
 
-fn benchExe(ctx: Context, name: []const u8, imports: []const std.Build.Module.Import, zio: *std.Build.Module) *std.Build.Step.Compile {
+fn benchExe(ctx: Context, name: []const u8, imports: []const std.Build.Module.Import, scheduling: []const u8) *std.Build.Step.Compile {
     const module = ctx.module("tests/bench/main.zig", imports);
-    module.addImport("zio", zio);
+    const options = ctx.b.addOptions();
+    options.addOption([]const u8, "scheduling", scheduling);
+    module.addOptions("runtime_options", options);
     return ctx.b.addExecutable(.{ .name = name, .root_module = module });
 }

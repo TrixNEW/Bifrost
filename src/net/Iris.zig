@@ -1,4 +1,5 @@
 const std = @import("std");
+const zio = @import("zio");
 const builtin = @import("builtin");
 const iris = if (supported) @import("iris") else struct {};
 const Backend = @import("../backend/Backend.zig");
@@ -89,9 +90,19 @@ pub fn wake(self: *Iris) void {
     if (supported) self.loop.wake();
 }
 
-pub fn poll(self: *Iris, timeout: u64) void {
+fn pollLoop(loop: *Loop, timeout: i32) error{Canceled}!void {
+    // A blocking epoll_wait on a pinned executor starves console, signal and network tasks.
+    if (timeout == 0 or loop.timeoutMs() == 0) {
+        try zio.maybeYield();
+        loop.poll(0);
+    } else {
+        zio.blockInPlaceReserved(Loop.poll, .{ loop, timeout });
+    }
+}
+
+pub fn poll(self: *Iris, timeout: u64) error{Canceled}!void {
     if (!supported) return;
-    self.loop.poll(@intCast(timeout));
+    try pollLoop(self.loop, @intCast(timeout));
     while (self.loop.next()) |event| switch (event) {
         inline else => |e, tag| {
             // An abandoned transfer may still have events in this poll. Handles include the generation.
@@ -155,7 +166,7 @@ pub fn probe(self: *const Iris, index: usize, timeout: u32) !u32 {
     while (true) {
         const left = end -| clock.ms(self.io);
         if (left == 0) return error.Timeout;
-        loop.poll(@intCast(@min(left, 100)));
+        try pollLoop(loop, @intCast(@min(left, 100)));
         while (loop.next()) |event| switch (event) {
             .message => |m| {
                 if (auth.sent) return auth.verify(self.backends[index].identity_key.?, m.data, true);
@@ -294,6 +305,30 @@ pub const Channel = struct {
         return false;
     }
 };
+
+test "idle Iris polling leaves a single executor available for shutdown" {
+    if (!supported) return error.SkipZigTest;
+    const rt = try zio.Runtime.init(std.testing.allocator, .{ .executors = .exact(1) });
+    defer rt.deinit();
+    const loop = try Loop.init(std.testing.allocator, .{ .max_connections = 1, .pooled_buffers = 2 });
+    defer loop.deinit();
+    const Check = struct {
+        fn stop(l: *Loop, stopped: *std.atomic.Value(bool)) void {
+            stopped.store(true, .release);
+            l.wake();
+        }
+
+        fn run(l: *Loop) !void {
+            var stopped = std.atomic.Value(bool).init(false);
+            var task = try zio.spawn(stop, .{ l, &stopped });
+            defer task.join();
+            try pollLoop(l, 1000);
+            try std.testing.expect(stopped.load(.acquire));
+        }
+    };
+    var task = try rt.spawn(Check.run, .{loop});
+    try task.join();
+}
 
 test "Iris TLS and NetherNet load separate credentials in one process" {
     if (!supported) return error.SkipZigTest;

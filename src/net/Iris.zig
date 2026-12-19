@@ -228,10 +228,18 @@ pub const Channel = struct {
         const owner = self.owner;
         std.debug.assert(owner.channels.remove(self.handle));
         owner.loop.close(self.handle, .abort);
-        self.rx.deinit(self.storage.allocator());
+        self.releaseReceived();
         self.storage.deinit();
         self.tx.deinit(owner.gpa);
         owner.gpa.destroy(self);
+    }
+
+    fn releaseReceived(self: *Channel) void {
+        // The packet list and all payloads share the receive arena.
+        if (self.rx.budget) |budget| budget.release(self.rx.bytes);
+        self.rx.packets = .empty;
+        self.rx.bytes = 0;
+        self.read = 0;
     }
 
     fn fail(self: *Channel, err: anyerror) void {
@@ -249,8 +257,12 @@ pub const Channel = struct {
             return;
         }
         try self.rx.push(self.storage.allocator(), data);
-        if (self.rx.items().len == self.rx.max_packets or self.rx.bytes >= NetherNet.backlog_bytes)
+        if (self.receiveFull())
             self.owner.loop.setPaused(self.handle, true);
+    }
+
+    fn receiveFull(self: *const Channel) bool {
+        return self.rx.items().len == self.rx.max_packets or self.rx.bytes >= NetherNet.backlog_bytes;
     }
 
     pub fn next(self: *Channel) !?NetherNet.Message {
@@ -262,11 +274,9 @@ pub const Channel = struct {
         if (self.read != 0) {
             // Iris lends each frame only until next(). Avoid retaining chunk-sized
             // allocations after the last borrowed message has been consumed.
-            self.rx.clear(self.storage.allocator());
-            self.rx.packets = .empty;
+            if (self.receiveFull()) self.owner.loop.setPaused(self.handle, false);
+            self.releaseReceived();
             _ = self.storage.reset(.{ .retain_with_limit = 16 << 10 });
-            self.read = 0;
-            self.owner.loop.setPaused(self.handle, false);
         }
         if (self.failure) |err| return err;
         return null;
@@ -305,6 +315,31 @@ pub const Channel = struct {
         return false;
     }
 };
+
+test "Iris releases receive budget after the last borrowed packet and on teardown" {
+    if (!supported) return error.SkipZigTest;
+    var budget: Budget = .init(6);
+    var ch: Channel = undefined;
+    ch.storage = .init(std.testing.allocator);
+    defer ch.storage.deinit();
+    ch.rx = .init(64, 3 << 20, &budget);
+    ch.read = 0;
+    ch.ready = true;
+    ch.auth.sent = true;
+    ch.failure = null;
+    for (0..2) |_| {
+        try ch.receive("one");
+        try ch.receive("two");
+        try std.testing.expectEqualStrings("one", (try ch.next()).?.data);
+        try std.testing.expectEqualStrings("two", (try ch.next()).?.data);
+        try std.testing.expectEqual(6, budget.used.load(.monotonic));
+        try std.testing.expect(try ch.next() == null);
+        try std.testing.expectEqual(0, budget.used.load(.monotonic));
+    }
+    try ch.receive("unread");
+    ch.releaseReceived();
+    try std.testing.expectEqual(0, budget.used.load(.monotonic));
+}
 
 test "idle Iris polling leaves a single executor available for shutdown" {
     if (!supported) return error.SkipZigTest;

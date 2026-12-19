@@ -233,17 +233,41 @@ test "a backend disconnect closes the managed player" {
     try setup.running.waitForStat(.links_closed, 1);
 }
 
+test "disconnects during admission leave room for the next managed player" {
+    var setup: Setup = undefined;
+    try setup.start(try trusted());
+    defer setup.deinit();
+
+    for (0..4) |_| {
+        const player = try managed.Player.connect(io, setup.running.address(), 2);
+        player.destroy();
+    }
+    {
+        const player = try managed.Player.connect(io, setup.running.address(), 2);
+        defer player.destroy();
+        try player.settings(current_version);
+    }
+    try fixtures.waitFor(io, &setup.running.proxy.admission.active, 0);
+    setup.running.stop();
+    const stats = setup.running.stats();
+    try std.testing.expectEqual(stats.sessions_accepted, stats.links_closed);
+}
+
 test "leaving at every login stage frees the managed link" {
     var setup: Setup = undefined;
     try setup.start(try trusted());
     defer setup.deinit();
 
     for (0..4) |stage| {
-        const player = try managed.Player.connect(io, setup.running.address(), 2);
-        if (stage >= 1) try player.settings(current_version);
-        if (stage >= 2) try player.sendLogin("Steve", "2535400000000001", player.key);
-        if (stage >= 3) try player.awaitLoginStatus();
-        player.destroy();
+        {
+            const player = try managed.Player.connect(io, setup.running.address(), 2);
+            defer player.destroy();
+            // A local dial can finish before the proxy has accepted the link.
+            if (stage == 0) try setup.running.waitForStat(.sessions_accepted, 1);
+            if (stage >= 1) try player.settings(current_version);
+            if (stage >= 2) try player.sendLogin("Steve", "2535400000000001", player.key);
+            if (stage >= 3) try player.awaitLoginStatus();
+        }
         try setup.running.waitForStat(.links_closed, stage + 1);
     }
     setup.running.stop();

@@ -251,6 +251,9 @@ fn readServer(config: *Config, section: *const toml.Table, diag: *Diagnostic) Er
             config.bind = try address(diag, key, value, true);
         } else if (eql(key.name.?, "metrics")) {
             config.metrics_bind = try address(diag, key, value, false);
+        } else if (eql(key.name.?, "metrics_timings")) {
+            if (value != .boolean) return fail(diag, key, "expected true or false", .{});
+            config.metrics_timings = value.boolean;
         } else if (eql(key.name.?, "motd")) {
             const text = try string(diag, key, value);
             if (std.mem.startsWith(u8, text, "MCPE;"))
@@ -723,6 +726,9 @@ test "metrics are off unless an address is given" {
     try std.testing.expectEqual(@as(?IpAddress, null), (try parse(std.testing.allocator, backend, &diag)).metrics_bind);
     const config = try parse(std.testing.allocator, "[server]\nmetrics = \"127.0.0.1:9100\"\n" ++ backend, &diag);
     try std.testing.expectEqual(@as(u16, 9100), config.metrics_bind.?.getPort());
+    try std.testing.expect(config.metrics_timings);
+    const lean = try parse(std.testing.allocator, "[server]\nmetrics_timings = false\n" ++ backend, &diag);
+    try std.testing.expect(!lean.metrics_timings);
 }
 
 test "backend identity keys load as P-384 pins" {

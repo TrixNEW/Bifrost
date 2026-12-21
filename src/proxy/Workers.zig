@@ -134,6 +134,9 @@ pub fn create(gpa: std.mem.Allocator, io: std.Io, config: Config, options: Optio
             log.warn("Metrics disabled, can't serve on {f}: {t}", .{ address, err });
             break :failed null;
         };
+        if (self.metrics != null and config.metrics_timings) {
+            for (self.proxies) |proxy| proxy.env.timings = &proxy.timings;
+        }
     }
     return self;
 }
@@ -258,8 +261,6 @@ pub fn totals(self: *const Workers) Stats {
 
 pub fn writeMetrics(self: *const Workers, w: *std.Io.Writer) std.Io.Writer.Error!void {
     const totals_now = self.totals();
-    var timings: Metrics.Timings = .{};
-    for (self.proxies) |proxy| timings.add(&proxy.timings);
     try Metrics.value(w, "players_online", "gauge", "Players admitted and not yet gone.", self.admission.active.load(.monotonic));
     try Metrics.value(w, "links_active", "gauge", "Player links the workers hold.", totals_now.links_active);
     try Metrics.value(w, "sessions_accepted_total", "counter", "Players accepted.", totals_now.sessions_accepted);
@@ -311,9 +312,13 @@ pub fn writeMetrics(self: *const Workers, w: *std.Io.Writer) std.Io.Writer.Error
     try Metrics.value(w, "transfers_started_total", "counter", "Transfers started.", totals_now.transfers_started);
     try Metrics.value(w, "transfers_committed_total", "counter", "Transfers that finished.", totals_now.transfers_committed);
     try Metrics.value(w, "transfers_failed_total", "counter", "Transfers that failed or timed out.", totals_now.transfers_failed_before_commit + totals_now.transfers_failed_after_commit + totals_now.transfers_timed_out);
-    try Metrics.histogram(w, "turn_seconds", "Time each worker turn spends working.", &timings.turn);
-    try Metrics.histogram(w, "backend_dial_seconds", "Time to connect a player to a backend.", &timings.dial);
-    try Metrics.histogram(w, "transfer_seconds", "Time from transfer start to commit.", &timings.transfer);
+    if (self.metrics != null and self.config.metrics_timings) {
+        var timings: Metrics.Timings = .{};
+        for (self.proxies) |proxy| timings.add(&proxy.timings);
+        try Metrics.histogram(w, "turn_seconds", "Time each worker turn spends working.", &timings.turn);
+        try Metrics.histogram(w, "backend_dial_seconds", "Time to connect a player to a backend.", &timings.dial);
+        try Metrics.histogram(w, "transfer_seconds", "Time from transfer start to commit.", &timings.transfer);
+    }
     const plugins = self.plugins orelse return;
     try Metrics.header(w, "plugin_calls_total", "counter", "Plugin callbacks run.");
     for (plugins.loaded.items, 0..) |loaded, i| try pluginLine(w, "plugin_calls_total", loaded.label(), plugins.totals(i).calls);

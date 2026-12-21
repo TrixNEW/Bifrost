@@ -3,6 +3,8 @@
 bind = "0.0.0.0:19132"
 # Prometheus metrics at http://<address>/metrics, off unless set
 # metrics = "127.0.0.1:9100"
+# Set false for counters and gauges only, without timing histograms
+# metrics_timings = false
 workers = 1
 # Shown in the server list
 motd = "Bifrost"

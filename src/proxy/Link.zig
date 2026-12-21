@@ -73,7 +73,7 @@ pub const Env = struct {
     max_transfers: u32,
     next_epoch: *Transfer.State.Epoch,
     events: Events,
-    timings: *Metrics.Timings,
+    timings: ?*Metrics.Timings = null,
 };
 
 env: *const Env,
@@ -802,7 +802,8 @@ fn observe(self: *Link, observer: *Observer, direction: bedwire.TapDirection, pa
 }
 
 fn adopt(self: *Link, result: Dial.Result) void {
-    const took = Log.elapsed(Metrics.sinceUs(self.env.io, self.dial_started_ns) / std.time.us_per_ms);
+    const dial_us = Metrics.sinceUs(self.env.io, self.dial_started_ns);
+    const took = Log.elapsed(dial_us / std.time.us_per_ms);
     const backend = self.env.router.get(self.backend_id);
     const connection = result catch |err| {
         self.env.stats.bump(.backend_failures, 1);
@@ -827,7 +828,7 @@ fn adopt(self: *Link, result: Dial.Result) void {
     self.backend.?.watch(Scheduler.linkNotify(self));
     self.network_rates = .{};
     self.env.stats.bump(.backends_connected, 1);
-    self.env.timings.dial.record(Metrics.sinceUs(self.env.io, self.dial_started_ns));
+    if (self.env.timings) |timings| timings.dial.record(dial_us);
     if (self.session == null) return self.dropBackend();
     if (self.managed) |managed| return managed.backendConnected(self.ends()) catch |err| self.fail(err);
     self.flushPending() catch |err| self.fail(err);
@@ -893,23 +894,26 @@ fn endTransfer(self: *Link, event: ?Transfer.State.Event) void {
     if (self.managed) |managed| managed.moving = false;
     self.env.transfers.* -= 1;
     if (event) |cause| transfer.end(self.env.io, self.env.stats, cause);
-    if (transfer.outcome == .committed) self.env.timings.transfer.record(Metrics.sinceUs(self.env.io, self.transfer_started_ns));
+    const elapsed_us = Metrics.sinceUs(self.env.io, self.transfer_started_ns);
+    if (self.env.timings) |timings| {
+        if (transfer.outcome == .committed) timings.transfer.record(elapsed_us);
+    }
     if (transfer.state.phase.committed()) {
         self.vacate();
         self.occupied = transfer.target;
         self.backend_id = transfer.target;
         self.network_rates = .{};
     } else self.env.router.release(transfer.target);
-    self.logTransfer(transfer, source, event);
+    self.logTransfer(transfer, source, event, elapsed_us);
     self.publishState();
     self.env.events.transferEnded(self.player, source.index(), transfer.target.index(), failure(transfer));
     transfer.destroy(self.env.gpa, self.env.io);
 }
 
-fn logTransfer(self: *const Link, transfer: *const Transfer, source: Backend.Id, event: ?Transfer.State.Event) void {
+fn logTransfer(self: *const Link, transfer: *const Transfer, source: Backend.Id, event: ?Transfer.State.Event, elapsed_us: u64) void {
     const from = self.env.router.get(source).name();
     const to = self.env.router.get(transfer.target).name();
-    const took = Log.elapsed(Metrics.sinceUs(self.env.io, self.transfer_started_ns) / std.time.us_per_ms);
+    const took = Log.elapsed(elapsed_us / std.time.us_per_ms);
     const why: []const u8 = switch (failure(transfer)) {
         .none => return transfer_log.debug("{f} moved {s} -> {s} in {f}", .{ self.who(), from, to, took }),
         .incompatible_content => "the target's resource packs don't match",

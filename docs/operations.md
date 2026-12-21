@@ -109,6 +109,7 @@ Beyond the traffic, queue and transfer counters, `bifrost_backend_up`, `bifrost_
 rejected, unverifiable, throttled and the three stage timeouts, `bifrost_backend_redirects_total{result}` counts
 backend Transfer packets proxied or blocked, and the `turn_seconds`, `backend_dial_seconds` and
 `transfer_seconds` histograms show worker turn time, dial time and transfer time.
+Set [server] metrics_timings = false to skip histogram recording and export. Omitting metrics disables both the listener and histograms. Overload protection still tracks worker activity.
 Routine joins, departures and completed transfers require debug logging.
 
 `bifrost_protection_level` (0 normal, 1 elevated, 2 severe), `bifrost_pending_logins`,

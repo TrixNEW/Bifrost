@@ -27,6 +27,7 @@ pub const default_identity_file = "bifrost-identity.der";
 
 bind: IpAddress = .{ .ip4 = .unspecified(19132) },
 metrics_bind: ?IpAddress = null,
+metrics_timings: bool = true,
 workers: u8 = 1,
 max_players: u32 = 4096,
 max_players_per_ip: u32 = 0,

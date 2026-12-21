@@ -192,7 +192,6 @@ pub fn create(gpa: std.mem.Allocator, io: std.Io, config: Config, options: Optio
         .max_transfers = config.max_transfers,
         .next_epoch = &self.next_epoch,
         .events = .{ .plugins = options.plugins, .worker = options.worker },
-        .timings = &self.timings,
     };
     return self;
 }
@@ -463,12 +462,14 @@ fn drain(self: *Proxy) void {
 fn turn(self: *Proxy) void {
     self.scheduler.wait(sweep_interval_ms) catch return self.stop();
     if (self.stop_requested.load(.acquire)) return;
-    const busy_since = clock.ns(self.io);
-    defer {
+    const track_busy = self.admission.mode != .off;
+    const measure = track_busy or self.env.timings != null;
+    const busy_since = if (measure) clock.ns(self.io) else 0;
+    defer if (measure) {
         const busy_us = Metrics.sinceUs(self.io, busy_since);
-        self.timings.turn.record(busy_us);
-        self.stats.bump(.busy_us, busy_us);
-    }
+        if (self.env.timings) |timings| timings.turn.record(busy_us);
+        if (track_busy) self.stats.bump(.busy_us, busy_us);
+    };
 
     self.drainMailbox();
     const level = self.admission.level.load(.monotonic);

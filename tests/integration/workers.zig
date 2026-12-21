@@ -196,9 +196,24 @@ test "an occupied metrics port does not prevent player traffic" {
     try running.start(blocked, config);
     defer running.deinit();
     try std.testing.expect(running.workers.metricsAddress() == null);
+    try std.testing.expect(running.workers.proxies[0].env.timings == null);
     var player: Player = try .connect(io, running.address());
     defer player.deinit();
     try player.roundTrip("\xfehello");
+}
+
+test "metrics can serve counters without recording timings" {
+    var config = try workersConfig(fixtures.nowhere, 1);
+    config.metrics_bind = fixtures.loopback;
+    config.metrics_timings = false;
+    var running: RunningWorkers = undefined;
+    try running.start(io, config);
+    defer running.deinit();
+    try std.testing.expect(running.workers.proxies[0].env.timings == null);
+    var buffer: [64 * 1024]u8 = undefined;
+    const page = try scrape(running.workers.metricsAddress().?, "GET /metrics HTTP/1.1\r\n\r\n", &buffer);
+    try std.testing.expect(std.mem.indexOf(u8, page, "bifrost_players_online 0\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "_bucket{") == null);
 }
 
 test "the metrics endpoint serves Prometheus text and refuses other paths" {

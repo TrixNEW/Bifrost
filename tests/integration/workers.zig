@@ -177,6 +177,30 @@ fn scrape(address: std.Io.net.IpAddress, request: []const u8, buffer: []u8) ![]c
     return buffer[0..len];
 }
 
+test "an occupied metrics port does not prevent player traffic" {
+    var vtable = io.vtable.*;
+    vtable.netListenIp = struct {
+        fn listen(data: ?*anyopaque, address: *const std.Io.net.IpAddress, options: std.Io.net.IpAddress.ListenOptions) std.Io.net.IpAddress.ListenError!std.Io.net.Socket {
+            if (address.getPort() == 9100) return error.AddressInUse;
+            return io.vtable.netListenIp(data, address, options);
+        }
+    }.listen;
+    var blocked = io;
+    blocked.vtable = &vtable;
+    var backend: Backend = undefined;
+    try backend.start(io, .{});
+    defer backend.deinit();
+    var config = try workersConfig(backend.address(), 1);
+    config.metrics_bind = .{ .ip4 = .loopback(9100) };
+    var running: RunningWorkers = undefined;
+    try running.start(blocked, config);
+    defer running.deinit();
+    try std.testing.expect(running.workers.metricsAddress() == null);
+    var player: Player = try .connect(io, running.address());
+    defer player.deinit();
+    try player.roundTrip("\xfehello");
+}
+
 test "the metrics endpoint serves Prometheus text and refuses other paths" {
     var backend: Backend = undefined;
     try backend.start(io, .{});

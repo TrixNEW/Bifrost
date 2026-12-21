@@ -39,6 +39,7 @@ dropped: std.atomic.Value(u64) = .init(0),
 plugins: ?*Plugins,
 auth: Observer.Auth,
 metrics: ?std.Io.net.Server = null,
+metrics_task: ?std.Io.Future(void) = null,
 console: bool = false,
 console_reply: Console.Reply = .{},
 
@@ -97,8 +98,6 @@ pub fn create(gpa: std.mem.Allocator, io: std.Io, config: Config, options: Optio
         .private_backend_ice = config.private_backend_ice,
     });
     errdefer self.transport.deinit();
-    if (config.metrics_bind) |address| self.metrics = try address.listen(io, .{ .reuse_address = true });
-    errdefer if (self.metrics) |*server| server.deinit(io);
     self.health = .init(self.config.backends(), config.health_interval_ms, config.health_timeout_ms);
     self.proxies = try gpa.alloc(*Proxy, config.workers);
     errdefer gpa.free(self.proxies);
@@ -131,10 +130,27 @@ pub fn create(gpa: std.mem.Allocator, io: std.Io, config: Config, options: Optio
         // It only reaches the console, so only a console at trace wants it
         .trace = config.log_level == .trace,
     });
+    if (config.metrics_bind) |address| {
+        self.startMetrics(address) catch |err| {
+            log.warn("Metrics disabled, can't serve on {f}: {t}", .{ address, err });
+            self.config.metrics_bind = null;
+            for (self.proxies) |proxy| proxy.config.metrics_bind = null;
+        };
+    }
     return self;
 }
 
+fn startMetrics(self: *Workers, address: std.Io.net.IpAddress) !void {
+    self.metrics = try address.listen(self.io, .{ .reuse_address = true });
+    errdefer {
+        self.metrics.?.deinit(self.io);
+        self.metrics = null;
+    }
+    self.metrics_task = try self.io.concurrent(serveMetrics, .{self});
+}
+
 pub fn destroy(self: *Workers) void {
+    if (self.metrics_task) |*task| task.cancel(self.io);
     if (self.listener) |listener| listener.destroy(self.gpa);
     for (self.proxies) |proxy| proxy.destroy();
     self.transport.deinit();
@@ -224,8 +240,6 @@ pub fn run(self: *Workers) !void {
     defer if (keys_task) |*task| task.cancel(self.io);
     var console_task: ?std.Io.Future(void) = if (self.console) try self.io.concurrent(readConsole, .{self}) else null;
     defer if (console_task) |*task| task.cancel(self.io);
-    var metrics_task: ?std.Io.Future(void) = if (self.metrics != null) try self.io.concurrent(serveMetrics, .{self}) else null;
-    defer if (metrics_task) |*task| task.cancel(self.io);
 
     for (tasks) |*task| task.await(self.io);
     started = 0;

@@ -101,7 +101,8 @@ A file or download that doesn't parse leaves the loaded keys in place and logs o
 
 `[server] metrics = "127.0.0.1:9100"` serves Prometheus text at `/metrics`. It has no authentication, so keep it on
 loopback or a private network; Bifrost warns at startup when it listens anywhere else. One scrape is answered at a
-time and each gets 2 seconds in total.
+time and each gets 2 seconds in total. If the metrics listener cannot start, Bifrost logs a warning and continues
+serving players. Correct the listener error and restart Bifrost to restore scraping.
 
 Beyond the traffic, queue and transfer counters, `bifrost_backend_up`, `bifrost_backend_players` and
 `bifrost_backend_draining` describe each backend, `bifrost_login_failures_total{cause}` splits failed logins into

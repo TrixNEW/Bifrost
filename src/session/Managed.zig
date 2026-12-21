@@ -129,11 +129,26 @@ client_dimension: i32 = Handoff.overworld,
 hold: ?*Queue = null,
 syncing: bool = false,
 dimension_acks: u32 = 0,
-// Dimension changes the client hasn't acknowledged. Those still open at a transfer's commit answer the old
-// backend, so their acks mustn't count as the handoff's.
-unacked_changes: u32 = 0,
+// Dimension changes the client hasn't answered. Those still open at a transfer's commit answer the
+// old backend, so their acks mustn't count as the handoff's.
+unacked_legacy: u32 = 0, // id-less changes, which a legacy PlayerAction answers
+// Id'd changes whose screen the client hasn't closed. Backends serialize dimension changes, so
+// spillover is rare; a full set evicts its oldest, letting the backend expire that change itself.
+backend_pending_ids: [3]?u32 = .{ null, null, null },
 stale_acks: u32 = 0,
 handoff_acks: u8 = 0,
+// The handoff's change the client hasn't answered yet, by the id we sent it. Null once counted.
+handoff_pending_id: ?u32 = null,
+// Set once a screen ack settles a handoff step, so a legacy twin (some clients send both) is ignored.
+ack_by_screen: bool = false,
+// The pending handoff id is the via detour's, not the target's. The via's fake world can never
+// finish loading, so its step also settles on the screen opening, not only its closing.
+handoff_via_pending: bool = false,
+// A step was forced at its deadline: this client answers late or not at all, so any legacy ack
+// that shows up afterwards names a step already settled and must not stand in for the next one.
+handoff_silent: bool = false,
+// Source of handoff loading-screen ids, drawn from the band Handoff.allocated reserves for the proxy.
+loading_ids: u32 = Handoff.proxy_id_base,
 target_spawned: bool = false,
 client_ids: self_id.Ids = .{},
 backend_ids: self_id.Ids = .{},
@@ -469,10 +484,12 @@ fn sentToPlayer(self: *Managed, kind: ?protocol.PacketKind, packet: []const u8) 
         return;
     };
     if (kind == .change_dimension) {
-        const dimension = (try typed(decoded, .change_dimension)).dimension_id;
+        const change = try typed(decoded, .change_dimension);
         // Clients only answer a change to another dimension
-        if (dimension != self.client_dimension) self.unacked_changes +|= 1;
-        self.client_dimension = dimension;
+        if (change.dimension_id != self.client_dimension) {
+            if (change.loading_screen_id) |id| self.addBackendId(id) else self.unacked_legacy +|= 1;
+        }
+        self.client_dimension = change.dimension_id;
     }
     if (gameplay) self.gameplay.sent(self.gpa, decoded);
     if (client) self.client_state.observe(self.gpa, decoded) catch {
@@ -710,9 +727,16 @@ fn relayFromPlayer(self: *Managed, ends: Ends, packets: *bedwire.Packets, frame:
     while (packets.next()) |packet| {
         total += 1;
         const kind = Current.packetKind(packet.id);
-        if (kind == .player_action and (self.syncing or self.unacked_changes != 0) and Handoff.isAck(try decode(packet.bytes))) {
-            if (self.syncing and self.takeHandoffAck()) continue;
-            self.unacked_changes -|= 1;
+        // Screen acks always name a loading screen, ours or the backend's, so they're checked even
+        // when nothing is owed: a late answer to one of our steps must never reach the target.
+        const acked: ?Handoff.Ack = if (kind == .server_bound_loading_screen or (kind == .player_action and (self.syncing or self.unacked() != 0)))
+            Handoff.isAck(try decode(packet.bytes))
+        else
+            null;
+        if (acked) |ack| {
+            const consumed = self.consumeAck(ack);
+            if (self.syncing) log.debug("Dimension ack {s} {s}", .{ @tagName(ack), if (consumed) "consumed" else "forwarded" });
+            if (consumed) continue;
         } else if (kind == .virtual_container_close and try self.closedElsewhere(ends, packet.bytes)) {
             continue;
         } else if (self.syncing and Handoff.staleDuringSync(kind)) continue;
@@ -753,10 +777,76 @@ fn closedElsewhere(self: *Managed, ends: Ends, packet: []const u8) !bool {
 pub fn startSync(self: *Managed, handoff_acks: u8, target_dimension: i32) void {
     self.syncing = true;
     self.dimension_acks = 0;
-    self.stale_acks = self.unacked_changes;
-    self.unacked_changes = 0;
+    self.stale_acks = self.unacked();
+    self.unacked_legacy = 0;
+    self.backend_pending_ids = .{ null, null, null };
     self.handoff_acks = handoff_acks;
+    self.handoff_pending_id = null;
+    self.handoff_via_pending = false;
+    self.ack_by_screen = false;
+    self.handoff_silent = false;
     self.client_dimension = target_dimension;
+}
+
+fn unacked(self: *const Managed) u32 {
+    var total = self.unacked_legacy;
+    for (self.backend_pending_ids) |id| {
+        if (id != null) total += 1;
+    }
+    return total;
+}
+
+fn addBackendId(self: *Managed, id: u32) void {
+    for (&self.backend_pending_ids) |*slot| if (slot.* == null) {
+        slot.* = id;
+        return;
+    };
+    self.backend_pending_ids = .{ self.backend_pending_ids[1], self.backend_pending_ids[2], id };
+}
+
+fn dropBackendId(self: *Managed, id: u32) bool {
+    for (&self.backend_pending_ids) |*slot| if (slot.* == id) {
+        slot.* = null;
+        return true;
+    };
+    return false;
+}
+
+/// Takes one dimension-change ack, saying whether the proxy consumed it. A true answer keeps the
+/// packet from the backend: it named a step of ours, or the old side of the switch.
+fn consumeAck(self: *Managed, ack: Handoff.Ack) bool {
+    switch (ack) {
+        // Screen acks name the change they settle, so they can't be confused with the handoff's.
+        .screen => |id| {
+            if (self.handoff_pending_id) |pending| if (id == pending) return self.takeHandoffScreenAck();
+            // Stale or late: it answers a screen the proxy itself handed out, or a change already
+            // settled. The target never issued an id in our band, so it must not see this.
+            if (self.syncing or Handoff.allocated(id)) return true;
+            // The backend's own id: our bookkeeping drops it, and the close still goes through so
+            // the backend can release whatever the open screen was holding.
+            _ = self.dropBackendId(id);
+            return false;
+        },
+        .start => |id| {
+            if (self.handoff_via_pending) {
+                if (self.handoff_pending_id) |pending| if (id == pending) return self.takeHandoffScreenAck();
+            }
+            // A screen in our band was opened by us alone; any other open screen during a switch
+            // belongs to its old side. Either way the target must not hear about it.
+            return self.syncing or Handoff.allocated(id);
+        },
+        // A legacy ack names no step. Outside a transfer it answers the current backend; during
+        // one only the pending step can take it, so duplicates and early answers die here rather
+        // than skip a step forward.
+        .legacy => {
+            if (!self.syncing) {
+                if (self.unacked_legacy != 0) self.unacked_legacy -= 1;
+                return false;
+            }
+            if (self.ack_by_screen or self.handoff_silent) return true;
+            return self.takeHandoffAck();
+        },
+    }
 }
 
 // Acks of changes from before the commit are dropped, then the handoff's own are counted, and later ones
@@ -766,10 +856,45 @@ fn takeHandoffAck(self: *Managed) bool {
         self.stale_acks -= 1;
         return true;
     }
+    // No pending id means the next step's change isn't out yet: nothing this ack could answer.
+    if (self.handoff_acks == 0 or self.handoff_pending_id == null) return false;
+    self.handoff_acks -= 1;
+    self.dimension_acks += 1;
+    self.handoff_pending_id = null;
+    self.handoff_via_pending = false;
+    return true;
+}
+
+// A screen ack proved which step it settles by its id, so unlike the legacy one it never
+// answers the old backend's still-open changes.
+fn takeHandoffScreenAck(self: *Managed) bool {
     if (self.handoff_acks == 0) return false;
     self.handoff_acks -= 1;
     self.dimension_acks += 1;
+    self.handoff_pending_id = null;
+    self.handoff_via_pending = false;
+    self.ack_by_screen = true;
     return true;
+}
+
+// A client that answers the handoff changes not at all must still get across: the transfer counts
+// the silent step settled once its deadline passes, like a backend gives up on a stuck screen.
+pub fn forceHandoffAck(self: *Managed) bool {
+    if (self.handoff_acks == 0) return false;
+    self.handoff_acks -= 1;
+    self.dimension_acks += 1;
+    self.handoff_pending_id = null;
+    self.handoff_via_pending = false;
+    self.handoff_silent = true;
+    return true;
+}
+
+// Handoff loading-screen ids, wrapped inside the reserved band so they never fall into the small
+// per-session range backends hand out. The band is wide enough that one session can't cycle it
+// while a screen it opened is still answerable.
+pub fn nextLoadingId(self: *Managed) u32 {
+    self.loading_ids = if (self.loading_ids == std.math.maxInt(u32)) Handoff.proxy_id_base + 1 else self.loading_ids + 1;
+    return self.loading_ids;
 }
 
 fn relayFromBackend(self: *Managed, ends: Ends, packets: *bedwire.Packets, frame: []const u8) !void {
@@ -785,10 +910,7 @@ fn relayFromBackend(self: *Managed, ends: Ends, packets: *bedwire.Packets, frame
         total += 1;
         const kind = Current.packetKind(packet.id);
         if (self.syncing and kind == .play_status) {
-            if ((try typed(try decode(packet.bytes), .play_status)).status == .playerspawn) {
-                self.target_spawned = true;
-                continue;
-            }
+            if ((try typed(try decode(packet.bytes), .play_status)).status == .playerspawn) self.target_spawned = true;
         }
         if (kind == .transfer and self.redirects(ends, packet.bytes)) continue;
         // A backend shutting down, or sending the player on, doesn't take them with it before the move is decided
@@ -1155,4 +1277,136 @@ test "sessions hold packets to the side the protocol lets send them" {
     try std.testing.expect(directions.permits(.client, 1020) and directions.permits(.server, 1020));
     try std.testing.expect(admits(.in_game, .client, text) and !admits(.in_game, .client, chunk));
     try std.testing.expect(!admits(.resource_packs, .client, text));
+}
+
+test "a modern client settles handoff steps by screen id, once each" {
+    var managed: Managed = .{ .gpa = std.testing.allocator, .shared = undefined, .player = undefined, .upstream = undefined, .early = .init(0, 0, null) };
+    managed.startSync(2, Handoff.overworld);
+    managed.handoff_pending_id = managed.nextLoadingId();
+    managed.handoff_via_pending = true;
+    const via = managed.handoff_pending_id.?;
+
+    // Opening the via's screen proves the client saw the detour
+    try std.testing.expect(managed.consumeAck(.{ .start = via }));
+    try std.testing.expectEqual(@as(u32, 1), managed.dimension_acks);
+    try std.testing.expectEqual(@as(?u32, null), managed.handoff_pending_id);
+
+    // The next step's change goes out, and closing its screen finishes the handoff
+    managed.handoff_pending_id = managed.nextLoadingId();
+    const target = managed.handoff_pending_id.?;
+    try std.testing.expect(managed.consumeAck(.{ .screen = target }));
+    try std.testing.expectEqual(@as(u32, 2), managed.dimension_acks);
+    try std.testing.expectEqual(@as(u8, 0), managed.handoff_acks);
+
+    // Duplicates of either step die here, and so does the legacy twin of a screen answer
+    try std.testing.expect(managed.consumeAck(.{ .screen = via }));
+    try std.testing.expect(managed.consumeAck(.{ .screen = target }));
+    try std.testing.expect(managed.consumeAck(.legacy));
+    try std.testing.expectEqual(@as(u32, 2), managed.dimension_acks);
+
+    // Once the switch is over, a late answer to our own screen must not reach the target
+    managed.syncing = false;
+    managed.ack_by_screen = false;
+    try std.testing.expect(managed.consumeAck(.{ .screen = target }));
+    try std.testing.expect(managed.consumeAck(.{ .start = via }));
+    try std.testing.expectEqual(@as(u32, 2), managed.dimension_acks);
+}
+
+test "a duplicate legacy ack can't settle a step whose change isn't out yet" {
+    var managed: Managed = .{ .gpa = std.testing.allocator, .shared = undefined, .player = undefined, .upstream = undefined, .early = .init(0, 0, null) };
+    managed.startSync(2, Handoff.overworld);
+    managed.handoff_pending_id = managed.nextLoadingId();
+    managed.handoff_via_pending = true;
+
+    try std.testing.expect(managed.consumeAck(.legacy)); // settles the via step
+    try std.testing.expectEqual(@as(u32, 1), managed.dimension_acks);
+
+    // The target's change hasn't been queued: the duplicate advances no step
+    try std.testing.expect(!managed.consumeAck(.legacy));
+    try std.testing.expectEqual(@as(u32, 1), managed.dimension_acks);
+    try std.testing.expectEqual(@as(u8, 1), managed.handoff_acks);
+
+    // Once it is out, the answer to it settles it
+    managed.handoff_pending_id = managed.nextLoadingId();
+    try std.testing.expect(managed.consumeAck(.legacy));
+    try std.testing.expectEqual(@as(u32, 2), managed.dimension_acks);
+}
+
+test "a forced silent step turns away the answers that arrive late" {
+    var managed: Managed = .{ .gpa = std.testing.allocator, .shared = undefined, .player = undefined, .upstream = undefined, .early = .init(0, 0, null) };
+    managed.startSync(1, Handoff.overworld);
+    managed.handoff_pending_id = managed.nextLoadingId();
+    const id = managed.handoff_pending_id.?;
+
+    try std.testing.expect(managed.forceHandoffAck());
+    try std.testing.expectEqual(@as(u32, 1), managed.dimension_acks);
+    // Neither the legacy nor the screen answer that shows up afterwards counts a second time
+    try std.testing.expect(managed.consumeAck(.legacy));
+    managed.syncing = false;
+    try std.testing.expect(managed.consumeAck(.{ .screen = id }));
+    try std.testing.expectEqual(@as(u32, 1), managed.dimension_acks);
+}
+
+test "backend acks keep every outstanding id and survive mixed clients" {
+    var managed: Managed = .{ .gpa = std.testing.allocator, .shared = undefined, .player = undefined, .upstream = undefined, .early = .init(0, 0, null) };
+    managed.addBackendId(11);
+    managed.addBackendId(12);
+    try std.testing.expectEqual(@as(u32, 2), managed.unacked());
+    try std.testing.expect(managed.dropBackendId(11));
+    try std.testing.expect(managed.dropBackendId(12));
+    try std.testing.expectEqual(@as(u32, 0), managed.unacked());
+
+    // A set that overflows forgets its oldest rather than losing count of the newest
+    managed.addBackendId(1);
+    managed.addBackendId(2);
+    managed.addBackendId(3);
+    managed.addBackendId(4);
+    try std.testing.expectEqual(@as(u32, 3), managed.unacked());
+    try std.testing.expect(!managed.dropBackendId(1));
+    try std.testing.expect(managed.dropBackendId(4));
+    try std.testing.expect(managed.dropBackendId(2));
+    try std.testing.expect(managed.dropBackendId(3));
+
+    // A close of the backend's own id still reaches the backend; its legacy twin can't underflow
+    managed.addBackendId(21);
+    try std.testing.expect(!managed.consumeAck(.{ .screen = 21 }));
+    try std.testing.expectEqual(@as(u32, 0), managed.unacked());
+    try std.testing.expect(!managed.consumeAck(.legacy));
+    try std.testing.expectEqual(@as(u32, 0), managed.unacked());
+
+    // Legacy answers count against legacy (id-less) changes only
+    managed.unacked_legacy = 1;
+    try std.testing.expect(!managed.consumeAck(.legacy));
+    try std.testing.expectEqual(@as(u32, 0), managed.unacked_legacy);
+    try std.testing.expect(!managed.consumeAck(.legacy));
+    try std.testing.expectEqual(@as(u32, 0), managed.unacked_legacy);
+}
+
+test "handoff loading ids stay and wrap inside the reserved band" {
+    var managed: Managed = .{ .gpa = std.testing.allocator, .shared = undefined, .player = undefined, .upstream = undefined, .early = .init(0, 0, null) };
+    try std.testing.expectEqual(@as(u32, Handoff.proxy_id_base + 1), managed.nextLoadingId());
+    managed.loading_ids = std.math.maxInt(u32);
+    const id = managed.nextLoadingId();
+    try std.testing.expectEqual(@as(u32, Handoff.proxy_id_base + 1), id);
+    try std.testing.expect(Handoff.allocated(id));
+}
+
+test "repeated transfers reuse the ack machine" {
+    var managed: Managed = .{ .gpa = std.testing.allocator, .shared = undefined, .player = undefined, .upstream = undefined, .early = .init(0, 0, null) };
+    for (0..3) |round| {
+        managed.startSync(2, if (round % 2 == 0) Handoff.nether else Handoff.overworld);
+        managed.handoff_pending_id = managed.nextLoadingId();
+        managed.handoff_via_pending = true;
+        try std.testing.expect(managed.consumeAck(.{ .start = managed.handoff_pending_id.? }));
+        managed.handoff_pending_id = managed.nextLoadingId();
+        const target = managed.handoff_pending_id.?;
+        try std.testing.expect(managed.consumeAck(.{ .screen = target }));
+        try std.testing.expectEqual(@as(u32, 2), managed.dimension_acks);
+        try std.testing.expectEqual(@as(u8, 0), managed.handoff_acks);
+        managed.syncing = false;
+        // A late duplicate of this round's screen must not touch the target; the next round's
+        // startSync resets the machine either way
+        try std.testing.expect(managed.consumeAck(.{ .screen = target }));
+    }
+    try std.testing.expectEqual(@as(u32, 2), managed.dimension_acks);
 }

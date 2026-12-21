@@ -56,6 +56,12 @@ pub const Player = struct {
     commands: ?[]u8 = null,
     hold_acks: bool = false,
     held_acks: usize = 0,
+    // modern clients answer an id'd change by opening (and, if close_screens, closing) its screen
+    modern_acks: bool = false,
+    close_screens: bool = true,
+    // like a real client, only close a screen once the spawn says the new world loaded
+    close_on_spawn: bool = false,
+    open_screens: std.ArrayList(u32) = .empty,
     runtime_id: u64 = 0,
 
     pub fn connect(io: std.Io, address: IpAddress, seed: u8) !*Player {
@@ -93,6 +99,7 @@ pub const Player = struct {
         self.game_packets.deinit(gpa);
         self.kinds.deinit(gpa);
         self.changes.deinit(gpa);
+        self.open_screens.deinit(gpa);
         for (self.actor_packets.items) |packet| gpa.free(packet);
         self.actor_packets.deinit(gpa);
         if (self.commands) |packet| gpa.free(packet);
@@ -220,6 +227,10 @@ pub const Player = struct {
                     try self.changes.append(gpa, (try protocol.Current.decodeBorrowed(packet.bytes, .{})).value.typed.change_dimension);
                     acks += 1;
                 }
+                if (kind == .play_status and self.close_on_spawn and self.open_screens.items.len != 0) {
+                    const status = (try protocol.Current.decodeBorrowed(packet.bytes, .{})).value.typed.play_status.status;
+                    if (status == .playerspawn) try self.closeScreens();
+                }
             }
         }
         if (self.hold_acks) {
@@ -235,13 +246,34 @@ pub const Player = struct {
 
     fn ack(self: *Player, count: usize) !void {
         var buffer: [64]u8 = undefined;
-        for (0..count) |_| try self.send(&.{try typedPacket(&buffer, .{ .player_action = .{
-            .player_runtime_id = 0,
-            .action = .changedimensionack,
-            .block_position = .{ .x = 0, .y = 0, .z = 0 },
-            .result_pos = .{ .x = 0, .y = 0, .z = 0 },
-            .face = 0,
+        for (self.changes.items[self.changes.items.len - count ..]) |change| {
+            const id = if (self.modern_acks) change.loading_screen_id else null;
+            if (id) |screen| {
+                try self.send(&.{try typedPacket(&buffer, .{ .server_bound_loading_screen = .{
+                    .loading_screen_packet_type = .startloadingscreen,
+                    .loading_screen_id = screen,
+                } })});
+                if (self.close_on_spawn) try self.open_screens.append(gpa, screen) else if (self.close_screens) try self.send(&.{try typedPacket(&buffer, .{ .server_bound_loading_screen = .{
+                    .loading_screen_packet_type = .endloadingscreen,
+                    .loading_screen_id = screen,
+                } })});
+            } else try self.send(&.{try typedPacket(&buffer, .{ .player_action = .{
+                .player_runtime_id = self.runtime_id,
+                .action = .changedimensionack,
+                .block_position = .{ .x = 0, .y = 0, .z = 0 },
+                .result_pos = .{ .x = 0, .y = 0, .z = 0 },
+                .face = 0,
+            } })});
+        }
+    }
+
+    fn closeScreens(self: *Player) !void {
+        var buffer: [64]u8 = undefined;
+        for (self.open_screens.items) |screen| try self.send(&.{try typedPacket(&buffer, .{ .server_bound_loading_screen = .{
+            .loading_screen_packet_type = .endloadingscreen,
+            .loading_screen_id = screen,
         } })});
+        self.open_screens.clearRetainingCapacity();
     }
 
     pub fn last(self: *const Player, comptime kind: protocol.PacketKind) !@FieldType(protocol.typed.Packet, @tagName(kind)) {
@@ -329,6 +361,7 @@ pub const Backend = struct {
     spawns: std.atomic.Value(u32) = .init(0),
     disconnects: std.atomic.Value(u32) = .init(0),
     sub_chunk_requests: std.atomic.Value(u32) = .init(0),
+    loading_acks: std.atomic.Value(u32) = .init(0),
     commands: std.atomic.Value(u32) = .init(0),
     virtual_closes: std.atomic.Value(u32) = .init(0),
     cache_reports: std.atomic.Value(u32) = .init(0),
@@ -781,6 +814,7 @@ pub const Backend = struct {
                     .messages = .{ .messages = .{ .message = "World unavailable", .filtered_message = "" } },
                 } })});
             },
+            .server_bound_loading_screen => _ = self.loading_acks.fetchAdd(1, .release),
             .set_local_player_as_initialised => {
                 if (session.state == .spawn_ready) try session.advance(.in_game);
                 _ = self.spawns.fetchAdd(1, .release);

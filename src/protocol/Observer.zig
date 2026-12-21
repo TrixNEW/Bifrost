@@ -51,7 +51,6 @@ pub const Event = enum {
 };
 
 tap: bedwire.Tap,
-gave_up: bool = false,
 watching: bool = true,
 verified: bool = false,
 identity: ?bedwire.Identity = null,
@@ -138,6 +137,5 @@ fn giveUp(self: *Observer, ctx: Context, err: anyerror) Event {
         return .auth_unavailable;
     }
     log.debug("Can't follow the handshake, relaying it opaquely: {t}", .{err});
-    self.gave_up = true;
     return .gave_up;
 }

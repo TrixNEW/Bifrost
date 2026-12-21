@@ -487,9 +487,7 @@ pub fn settleLogin(self: *Link) void {
     if (!self.pending_login or self.end_reason != null or !self.loginDone()) return;
     self.pending_login = false;
     const verified = if (self.managed) |managed| managed.identity.?.online else self.observer.?.verified;
-    const now = clock.ms(self.env.io);
-    if (self.observer == null or !self.observer.?.gave_up) self.env.timings.login.record((now -| self.created_ms) * std.time.us_per_ms);
-    self.env.admission.passed(self.env.io, self.address, verified and self.env.auth == .verify, now);
+    self.env.admission.passed(self.env.io, self.address, verified and self.env.auth == .verify, clock.ms(self.env.io));
 }
 
 /// What the way this session ended says about its address.

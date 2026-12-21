@@ -236,5 +236,12 @@ test "the metrics endpoint serves Prometheus text and refuses other paths" {
 
     const missing = try scrape(address, "GET / HTTP/1.1\r\n\r\n", &buffer);
     try std.testing.expect(std.mem.startsWith(u8, missing, "HTTP/1.1 404 Not Found\r\n"));
+    const stalled = try address.connect(io, .{ .mode = .stream });
+    defer stalled.close(io);
+    var partial: [64]u8 = undefined;
+    var incomplete = stalled.writer(io, &partial);
+    try incomplete.interface.writeAll("GET /metrics HTTP/1.1\r\n");
+    try incomplete.interface.flush();
     try running.stop();
+    try std.testing.expect(running.workers.metricsAddress() == null);
 }

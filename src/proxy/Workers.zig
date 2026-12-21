@@ -39,7 +39,6 @@ dropped: std.atomic.Value(u64) = .init(0),
 plugins: ?*Plugins,
 auth: Observer.Auth,
 metrics: ?std.Io.net.Server = null,
-metrics_task: ?std.Io.Future(void) = null,
 console: bool = false,
 console_reply: Console.Reply = .{},
 
@@ -131,28 +130,26 @@ pub fn create(gpa: std.mem.Allocator, io: std.Io, config: Config, options: Optio
         .trace = config.log_level == .trace,
     });
     if (config.metrics_bind) |address| {
-        self.startMetrics(address) catch |err| {
+        self.metrics = address.listen(io, .{ .reuse_address = true }) catch |err| failed: {
             log.warn("Metrics disabled, can't serve on {f}: {t}", .{ address, err });
+            break :failed null;
         };
     }
     return self;
 }
 
-fn startMetrics(self: *Workers, address: std.Io.net.IpAddress) !void {
-    self.metrics = try address.listen(self.io, .{ .reuse_address = true });
-    errdefer {
-        self.metrics.?.deinit(self.io);
+fn closeMetrics(self: *Workers) void {
+    if (self.metrics) |*server| {
+        server.deinit(self.io);
         self.metrics = null;
     }
-    self.metrics_task = try self.io.concurrent(serveMetrics, .{self});
 }
 
 pub fn destroy(self: *Workers) void {
-    if (self.metrics_task) |*task| task.cancel(self.io);
+    self.closeMetrics();
     if (self.listener) |listener| listener.destroy(self.gpa);
     for (self.proxies) |proxy| proxy.destroy();
     self.transport.deinit();
-    if (self.metrics) |*server| server.deinit(self.io);
     self.admission.deinit();
     self.gpa.free(self.proxies);
     self.gpa.destroy(self);
@@ -212,6 +209,7 @@ pub fn stop(self: *Workers) void {
 }
 
 pub fn run(self: *Workers) !void {
+    defer self.closeMetrics();
     const tasks = try self.gpa.alloc(std.Io.Future(void), self.proxies.len);
     defer self.gpa.free(tasks);
     var started: usize = 0;
@@ -238,6 +236,14 @@ pub fn run(self: *Workers) !void {
     defer if (keys_task) |*task| task.cancel(self.io);
     var console_task: ?std.Io.Future(void) = if (self.console) try self.io.concurrent(readConsole, .{self}) else null;
     defer if (console_task) |*task| task.cancel(self.io);
+
+    // Scrapes read plugin-owned counters. Join the reader before the caller unloads plugins.
+    var metrics_task: ?std.Io.Future(void) = if (self.metrics != null) self.io.concurrent(serveMetrics, .{self}) catch |err| failed: {
+        log.warn("Metrics disabled, can't start listener: {t}", .{err});
+        self.closeMetrics();
+        break :failed null;
+    } else null;
+    defer if (metrics_task) |*task| task.cancel(self.io);
 
     for (tasks) |*task| task.await(self.io);
     started = 0;

@@ -33,6 +33,9 @@ test "observes the login, then relays everything after it untouched" {
 
     running.stop();
     const stats = running.stats();
+    var logins: u64 = 0;
+    for (running.proxy.timings.login.counts) |count| logins += count;
+    try std.testing.expectEqual(@as(u64, 1), logins);
     try std.testing.expectEqual(@as(u64, 1), stats.logins_observed);
     try std.testing.expectEqual(@as(u64, 0), stats.observer_gave_up);
     try std.testing.expectEqual(@as(u64, frames.request.len + frames.login.len + opaque_bytes.len), stats.bytes_to_backend);

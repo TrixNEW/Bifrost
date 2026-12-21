@@ -492,6 +492,17 @@ fn turn(self: *Proxy) void {
         }
         self.stats.set(.player_buffered_bytes, buffered);
         self.stats.set(.links_active, self.links.count());
+        if (@import("../net/Iris.zig").supported and self.config.metrics_bind != null) {
+            if (self.scheduler.iris) |iris| {
+                const snapshot = iris.loop.getStats();
+                self.stats.set(.iris_send_queue_bytes, snapshot.send_queue_bytes);
+                self.stats.set(.iris_send_would_block, snapshot.send_would_block);
+                self.stats.set(.iris_protocol_errors, snapshot.protocol_errors);
+                self.stats.set(.iris_timeouts, snapshot.timeouts);
+                self.stats.set(.iris_handshake_failures, snapshot.handshake_failures);
+                self.stats.set(.iris_auth_failures, snapshot.auth_failures);
+            }
+        }
     }
     self.serviceReady() catch return self.stop();
     if (self.scheduler.iris == null and self.scheduler.hasReady()) self.scheduler.signal();

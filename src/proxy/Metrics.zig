@@ -32,6 +32,7 @@ pub const Histogram = struct {
 
 pub const Timings = struct {
     turn: Histogram = .{},
+    login: Histogram = .{},
     dial: Histogram = .{},
     transfer: Histogram = .{},
 

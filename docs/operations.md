@@ -108,6 +108,12 @@ Beyond the traffic, queue and transfer counters, `bifrost_backend_up`, `bifrost_
 rejected, unverifiable, throttled and the three stage timeouts, `bifrost_backend_redirects_total{result}` counts
 backend Transfer packets proxied or blocked, and the `turn_seconds`, `backend_dial_seconds` and
 `transfer_seconds` histograms show worker turn time, dial time and transfer time.
+`bifrost_login_seconds` measures successful proxy login gate completion from link creation at millisecond
+resolution. It excludes the subsequent backend join. Opaque passthrough fallbacks are counted separately in
+`bifrost_opaque_handshakes_total` and excluded from login timings.
+With Iris backends, each worker snapshots its loop during the one-second sweep. `bifrost_iris_*` reports send queue
+bytes, backpressure, protocol errors, timeouts, handshake and authentication failures. Probe loops are excluded.
+Routine joins, departures and completed transfers require debug logging.
 
 `bifrost_protection_level` (0 normal, 1 elevated, 2 severe), `bifrost_pending_logins`,
 `bifrost_admission_refusals_total{reason}`, `bifrost_unverified_sessions_total{outcome}`,

@@ -199,6 +199,8 @@ test "the metrics endpoint serves Prometheus text and refuses other paths" {
         "bifrost_players_online 1\n",
         "bifrost_messages_total{direction=\"to_backend\"} 1\n",
         "bifrost_messages_total{direction=\"to_player\"} 1\n",
+        "bifrost_opaque_handshakes_total 1\n",
+        "bifrost_login_seconds_count 0\n",
         "bifrost_backend_dial_seconds_count 1\n",
         "bifrost_turn_seconds_bucket{le=\"+Inf\"}",
         "bifrost_backend_up{backend=\"",

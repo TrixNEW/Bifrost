@@ -192,7 +192,7 @@ fn logEnd(self: *const Link) void {
     if (self.end_error) |err|
         log.info("{f} left {s} after {f}: {s} ({t})", .{ self.who(), backend, lasted, reason, err })
     else
-        log.info("{f} left {s} after {f}: {s}", .{ self.who(), backend, lasted, reason });
+        log.debug("{f} left {s} after {f}: {s}", .{ self.who(), backend, lasted, reason });
 }
 
 pub fn name(self: *const Link) []const u8 {
@@ -217,7 +217,7 @@ pub const Who = struct {
 fn logJoin(self: *Link) void {
     if (self.joined) return;
     self.joined = true;
-    log.info("{f} joined {s} from {f}", .{ self.who(), self.env.router.get(self.backend_id).name(), self.address });
+    log.debug("{f} joined {s} from {f}", .{ self.who(), self.env.router.get(self.backend_id).name(), self.address });
 }
 
 pub fn connect(self: *Link) !void {
@@ -487,7 +487,9 @@ pub fn settleLogin(self: *Link) void {
     if (!self.pending_login or self.end_reason != null or !self.loginDone()) return;
     self.pending_login = false;
     const verified = if (self.managed) |managed| managed.identity.?.online else self.observer.?.verified;
-    self.env.admission.passed(self.env.io, self.address, verified and self.env.auth == .verify, clock.ms(self.env.io));
+    const now = clock.ms(self.env.io);
+    if (self.observer == null or !self.observer.?.gave_up) self.env.timings.login.record((now -| self.created_ms) * std.time.us_per_ms);
+    self.env.admission.passed(self.env.io, self.address, verified and self.env.auth == .verify, now);
 }
 
 /// What the way this session ended says about its address.
@@ -911,7 +913,7 @@ fn logTransfer(self: *const Link, transfer: *const Transfer, source: Backend.Id,
     const to = self.env.router.get(transfer.target).name();
     const took = Log.elapsed(Metrics.sinceUs(self.env.io, self.transfer_started_ns) / std.time.us_per_ms);
     const why: []const u8 = switch (failure(transfer)) {
-        .none => return transfer_log.info("{f} moved {s} -> {s} in {f}", .{ self.who(), from, to, took }),
+        .none => return transfer_log.debug("{f} moved {s} -> {s} in {f}", .{ self.who(), from, to, took }),
         .incompatible_content => "the target's resource packs don't match",
         .failed_after_commit => "the target failed after the switch",
         .timed_out => "timed out",

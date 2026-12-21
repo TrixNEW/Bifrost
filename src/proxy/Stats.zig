@@ -53,6 +53,12 @@ busy_us: u64 = 0,
 // Gauges the worker refreshes once a second
 links_active: u64 = 0,
 player_buffered_bytes: u64 = 0,
+iris_send_queue_bytes: u64 = 0,
+iris_send_would_block: u64 = 0,
+iris_protocol_errors: u64 = 0,
+iris_timeouts: u64 = 0,
+iris_handshake_failures: u64 = 0,
+iris_auth_failures: u64 = 0,
 
 // Only the worker writes these, so a plain atomic store is enough
 pub fn bump(self: *Stats, comptime field: std.meta.FieldEnum(Stats), amount: u64) void {

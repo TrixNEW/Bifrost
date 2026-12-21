@@ -294,6 +294,16 @@ pub fn writeMetrics(self: *const Workers, w: *std.Io.Writer) std.Io.Writer.Error
     try Metrics.value(w, "transfers_committed_total", "counter", "Transfers that finished.", totals_now.transfers_committed);
     try Metrics.value(w, "transfers_failed_total", "counter", "Transfers that failed or timed out.", totals_now.transfers_failed_before_commit + totals_now.transfers_failed_after_commit + totals_now.transfers_timed_out);
     try Metrics.histogram(w, "turn_seconds", "Time each worker turn spends working.", &timings.turn);
+    if (self.health.iris != null) {
+        try Metrics.value(w, "iris_send_queue_bytes", "gauge", "Bytes queued for Iris backends.", totals_now.iris_send_queue_bytes);
+        try Metrics.value(w, "iris_send_would_block_total", "counter", "Iris sends deferred by backpressure.", totals_now.iris_send_would_block);
+        try Metrics.value(w, "iris_protocol_errors_total", "counter", "Iris connections closed for protocol errors.", totals_now.iris_protocol_errors);
+        try Metrics.value(w, "iris_timeouts_total", "counter", "Iris connections closed by timeouts.", totals_now.iris_timeouts);
+        try Metrics.value(w, "iris_handshake_failures_total", "counter", "Failed Iris handshakes.", totals_now.iris_handshake_failures);
+        try Metrics.value(w, "iris_auth_failures_total", "counter", "Failed Iris transport authentication.", totals_now.iris_auth_failures);
+    }
+    try Metrics.value(w, "opaque_handshakes_total", "counter", "Passthrough handshakes forwarded after decoding failed.", totals_now.observer_gave_up);
+    try Metrics.histogram(w, "login_seconds", "Time from link creation to passing the proxy login gate, measured in milliseconds and exported in seconds.", &timings.login);
     try Metrics.histogram(w, "backend_dial_seconds", "Time to connect a player to a backend.", &timings.dial);
     try Metrics.histogram(w, "transfer_seconds", "Time from transfer start to commit.", &timings.transfer);
     const plugins = self.plugins orelse return;

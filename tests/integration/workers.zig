@@ -16,6 +16,16 @@ fn workersConfig(backend: std.Io.net.IpAddress, count: u8) !bifrost.Config {
     return result;
 }
 
+fn expectRefused(running: *Running, reason: bifrost.Admission.Reason) !void {
+    // The proxy can close a refused connection before the client finishes negotiating.
+    if (Player.connect(io, running.address())) |connected| {
+        var extra = connected;
+        defer extra.deinit();
+        try extra.awaitClosed();
+    } else |err| if (err != error.ConnectionClosed) return err;
+    try std.testing.expectEqual(@as(u64, 1), running.proxy.admission.counters.refused.getPtr(reason).load(.monotonic));
+}
+
 test "max_players is shared by proxies using one admission" {
     var backend: Backend = undefined;
     try backend.start(io, .{});
@@ -36,9 +46,7 @@ test "max_players is shared by proxies using one admission" {
     defer second.deinit();
     try second.roundTrip("\xfehello");
 
-    var rejected: Player = try .connect(io, proxies[1].address());
-    defer rejected.deinit();
-    try rejected.awaitClosed();
+    try expectRefused(&proxies[1], .server_full);
 
     first.deinit();
     first_alive = false;
@@ -147,17 +155,14 @@ test "max_players_per_ip turns away extra players from one address" {
     try running.start(io, proxy_config, .{});
     defer running.deinit();
 
-    var players: [2]Player = undefined;
-    for (&players) |*player| player.* = try .connect(io, running.address());
-    defer for (&players) |*player| player.deinit();
-    for (&players) |*player| try player.roundTrip("\xfehello");
+    var first: Player = try .connect(io, running.address());
+    defer first.deinit();
+    var second: Player = try .connect(io, running.address());
+    defer second.deinit();
+    try first.roundTrip("\xfehello");
+    try second.roundTrip("\xfehello");
 
-    // A turned-away player can lose the race and see its dial fail instead of the close
-    if (Player.connect(io, running.address())) |connected| {
-        var extra = connected;
-        defer extra.deinit();
-        try extra.awaitClosed();
-    } else |_| {}
+    try expectRefused(&running, .address_full);
 
     running.stop();
     try std.testing.expectEqual(@as(u64, 2), running.stats().sessions_accepted);

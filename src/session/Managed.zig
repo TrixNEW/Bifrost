@@ -771,10 +771,31 @@ fn takeHandoffAck(self: *Managed) bool {
         self.stale_acks -= 1;
         return true;
     }
-    if (self.handoff_acks == 0) return false;
+    if (self.handoff_acks == 0) return self.unacked_changes == 0;
+    // The next change isn't sent until syncClient consumes the current ack.
+    if (self.dimension_acks != 0) return true;
     self.handoff_acks -= 1;
     self.dimension_acks += 1;
     return true;
+}
+
+test "duplicate dimension acknowledgments cannot skip the target handoff" {
+    var managed: Managed = undefined;
+    managed.unacked_changes = 1;
+    managed.startSync(2, Handoff.overworld);
+    try std.testing.expect(managed.takeHandoffAck());
+    try std.testing.expectEqual(0, managed.dimension_acks);
+    try std.testing.expect(managed.takeHandoffAck());
+    try std.testing.expect(managed.takeHandoffAck());
+    try std.testing.expectEqual(1, managed.dimension_acks);
+    try std.testing.expectEqual(1, managed.handoff_acks);
+
+    managed.dimension_acks = 0;
+    try std.testing.expect(managed.takeHandoffAck());
+    try std.testing.expectEqual(0, managed.handoff_acks);
+    try std.testing.expect(managed.takeHandoffAck());
+    managed.unacked_changes = 1;
+    try std.testing.expect(!managed.takeHandoffAck());
 }
 
 fn relayFromBackend(self: *Managed, ends: Ends, packets: *bedwire.Packets, frame: []const u8) !void {

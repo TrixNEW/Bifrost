@@ -510,6 +510,11 @@ test "a player sending more packets than the rate allows is closed" {
         var storage: [128][16]u8 = undefined;
         var packets: [128][]const u8 = undefined;
         for (&packets, &storage) |*packet, *buffer| packet.* = try managed.rawPacket(buffer, managed.game_packet_id, "spam");
+        if (deflate) {
+            // Over-budget packets must never reach the virtual screen handler.
+            const close = @import("bedrock_protocol").Current.packetId(.virtual_container_close).?;
+            packets[127] = try managed.rawPacket(&storage[127], close, "");
+        }
         try player.send(&packets);
         try player.awaitClosed();
 

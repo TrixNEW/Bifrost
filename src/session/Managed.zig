@@ -710,9 +710,14 @@ fn relayFromPlayer(self: *Managed, ends: Ends, packets: *bedwire.Packets, frame:
     var next_state: ?bedwire.State = null;
     var batch = self.newBatch(ends, false);
     errdefer batch.discard();
+    const now = clock.ms(ends.io);
     var total: usize = 0;
     var intact = true;
     while (packets.next()) |packet| {
+        if (!self.inbound_packets.take(now, 1)) {
+            ends.stats.bump(.packet_floods, 1);
+            return error.Flooding;
+        }
         total += 1;
         const kind = Current.packetKind(packet.id);
         if (kind == .player_action and (self.syncing or self.unacked_changes != 0) and Handoff.isAck(try decode(packet.bytes))) {
@@ -728,11 +733,6 @@ fn relayFromPlayer(self: *Managed, ends: Ends, packets: *bedwire.Packets, frame:
         const sent = try batch.add(packet.id, packet.bytes) orelse continue;
         if (sent.ptr != packet.bytes.ptr) intact = false;
         if (try self.sentToBackend(kind, sent)) |state| next_state = state;
-    }
-    // Tiny packets cost hooks and tracking each, yet barely count as bytes
-    if (!self.inbound_packets.take(clock.ms(ends.io), total)) {
-        ends.stats.bump(.packet_floods, 1);
-        return error.Flooding;
     }
     try batch.finish(frame, total, intact);
     if (next_state) |state| try self.advance(state);

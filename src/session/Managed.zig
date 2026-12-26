@@ -524,6 +524,7 @@ pub fn backendConnected(self: *Managed, ends: Ends) !void {
 // ClientState, the chunk radius, gameplay tracking and plugin commands have to see every batch
 fn relayable(self: *const Managed, direction: abi.Direction) bool {
     if (self.shared.transfers or !self.inGame()) return false;
+    if (direction == .from_player and self.shared.player_packets_per_second != 0) return false;
     // Backend Transfer packets are checked against [[backend]] unless any address is allowed
     if (direction == .from_backend and !self.shared.external_transfers) return false;
     const hooks = self.shared.hooks orelse return true;
@@ -573,11 +574,11 @@ fn relayed(stats: *Stats, payload: []const u8) void {
 
 pub fn fromPlayer(self: *Managed, ends: Ends, payload: []const u8) !void {
     if (self.relayable(.from_player)) if (ends.backend) |client| {
-        if (try relay(&self.player, &self.upstream.session, client, ends.stats, .bytes_to_backend, payload)) {
-            relayed(ends.stats, payload);
+        if (self.player.canRelayTo(&self.upstream.session)) {
             // Nothing was inflated here, so the limit counts what came off the wire
-            return self.charge(ends, payload.len);
-        }
+            try self.charge(ends, payload.len);
+            if (try relay(&self.player, &self.upstream.session, client, ends.stats, .bytes_to_backend, payload)) return relayed(ends.stats, payload);
+        } else ends.stats.bump(.managed_relay_incompatible, 1);
     };
     ends.stats.bump(.managed_decoded_batches, 1);
     ends.stats.bump(.managed_decoded_bytes, payload.len);
@@ -612,7 +613,11 @@ pub fn fromBackend(self: *Managed, ends: Ends, payload: []const u8) !void {
     // Bedwire refuses anything after a Disconnect, and the backend that sent it is on its way out
     if (self.held_kick != null) return;
     if (self.relayable(.from_backend)) {
-        if (try relay(&self.upstream.session, &self.player, ends.player, ends.stats, .bytes_to_player, payload)) return relayed(ends.stats, payload);
+        if (try relay(&self.upstream.session, &self.player, ends.player, ends.stats, .bytes_to_player, payload)) {
+            // A virtual screen may have opened without ClientState seeing it.
+            self.client_state.untracked = true;
+            return relayed(ends.stats, payload);
+        }
     }
     ends.stats.bump(.managed_decoded_batches, 1);
     ends.stats.bump(.managed_decoded_bytes, payload.len);
@@ -1113,6 +1118,7 @@ test "entity tracking alone keeps player batches on the opaque relay" {
     defer plugins.deinit();
     var shared: Shared = undefined;
     shared.transfers = false;
+    shared.player_packets_per_second = 0;
     shared.external_transfers = false;
     shared.hooks = .{ .plugins = &plugins, .worker = 0 };
     var managed: Managed = .{ .gpa = std.testing.allocator, .shared = &shared, .player = undefined, .upstream = undefined, .early = .init(0, 0, null) };

@@ -17,10 +17,10 @@ const Setup = struct {
     running: Running,
 
     fn start(self: *Setup, backend_trusts: managed.Ecdsa.PublicKey) !void {
-        return self.startWith(backend_trusts, false);
+        return self.startWith(backend_trusts, false, null);
     }
 
-    fn startWith(self: *Setup, backend_trusts: managed.Ecdsa.PublicKey, external_transfers: bool) !void {
+    fn startWith(self: *Setup, backend_trusts: managed.Ecdsa.PublicKey, external_transfers: bool, packet_limit: ?u32) !void {
         self.proxy_key = try managed.proxyKey(1);
         self.keys = try managed.keySet();
         errdefer self.keys.deinit();
@@ -28,6 +28,7 @@ const Setup = struct {
         errdefer self.backend.deinit();
         var config = try managed.config(&.{self.backend.address()});
         config.external_transfers = external_transfers;
+        if (packet_limit) |limit| config.player_packets_per_second = limit;
         try self.running.start(io, config, self.options());
     }
 
@@ -48,7 +49,7 @@ fn trusted() !managed.Ecdsa.PublicKey {
 
 test "a managed player logs in to a backend as the proxy and relays game packets" {
     var setup: Setup = undefined;
-    try setup.start(try trusted());
+    try setup.startWith(try trusted(), false, 0);
     defer setup.deinit();
 
     const player = try managed.Player.connect(io, setup.running.address(), 2);
@@ -80,7 +81,7 @@ test "matching compression relays in-game batches without decoding them" {
     // Unless any Transfer address is allowed, backend batches are still read for Transfer packets
     for ([_]bool{ true, false }, [_]u64{ 6, 3 }) |external, relayed| {
         var setup: Setup = undefined;
-        try setup.startWith(try trusted(), external);
+        try setup.startWith(try trusted(), external, 0);
         defer setup.deinit();
         setup.backend.deflate = true;
 
@@ -95,6 +96,25 @@ test "matching compression relays in-game batches without decoding them" {
         setup.running.stop();
         try std.testing.expectEqual(relayed, setup.running.stats().managed_relayed_batches);
     }
+}
+
+test "a metered player can close a virtual screen opened by an opaque backend batch" {
+    var setup: Setup = undefined;
+    try setup.startWith(try trusted(), true, null);
+    defer setup.deinit();
+    setup.backend.deflate = true;
+    const player = try managed.Player.connect(io, setup.running.address(), 2);
+    defer player.destroy();
+    try player.login("Steve", "2535400000000001");
+    try player.spawn();
+    var buffer: [128]u8 = undefined;
+    try player.send(&.{try managed.rawPacket(&buffer, managed.game_packet_id, "virtual")});
+    while (player.received(.virtual_container_open) == 0) try player.pump();
+    try player.send(&.{try managed.typedPacket(&buffer, .{ .virtual_container_close = .{ .session_id = 1, .kind = .closed, .cause = .user_closed } })});
+    try player.echo("done");
+    try std.testing.expectEqual(@as(u32, 1), setup.backend.virtual_closes.load(.acquire));
+    setup.running.stop();
+    try std.testing.expectEqual(@as(u64, 2), setup.running.stats().managed_relayed_batches);
 }
 
 test "with somewhere to transfer to, managed traffic is decoded but not encoded again" {
@@ -477,27 +497,23 @@ test "an account logging in again ends its older session" {
 }
 
 test "a player sending more packets than the rate allows is closed" {
-    var setup: Setup = undefined;
-    setup.proxy_key = try managed.proxyKey(1);
-    setup.keys = try managed.keySet();
-    defer setup.keys.deinit();
-    try setup.backend.start(io, try trusted());
-    defer setup.backend.deinit();
-    var config = try managed.config(&.{setup.backend.address()});
-    config.player_packets_per_second = 16;
-    try setup.running.start(io, config, setup.options());
-    defer setup.running.deinit();
+    for ([_]bool{ false, true }) |deflate| {
+        var setup: Setup = undefined;
+        try setup.startWith(try trusted(), false, 16);
+        defer setup.deinit();
+        setup.backend.deflate = deflate;
 
-    const player = try managed.Player.connect(io, setup.running.address(), 2);
-    defer player.destroy();
-    try player.login("Steve", "2535400000000001");
-    try player.spawn();
-    var storage: [128][16]u8 = undefined;
-    var packets: [128][]const u8 = undefined;
-    for (&packets, &storage) |*packet, *buffer| packet.* = try managed.rawPacket(buffer, managed.game_packet_id, "spam");
-    try player.send(&packets);
-    try player.awaitClosed();
+        const player = try managed.Player.connect(io, setup.running.address(), 2);
+        defer player.destroy();
+        try player.login("Steve", "2535400000000001");
+        try player.spawn();
+        var storage: [128][16]u8 = undefined;
+        var packets: [128][]const u8 = undefined;
+        for (&packets, &storage) |*packet, *buffer| packet.* = try managed.rawPacket(buffer, managed.game_packet_id, "spam");
+        try player.send(&packets);
+        try player.awaitClosed();
 
-    setup.running.stop();
-    try std.testing.expectEqual(@as(u64, 1), setup.running.stats().packet_floods);
+        setup.running.stop();
+        try std.testing.expectEqual(@as(u64, 1), setup.running.stats().packet_floods);
+    }
 }

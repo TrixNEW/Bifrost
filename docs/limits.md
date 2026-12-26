@@ -132,9 +132,10 @@ limits above.
 A throttled login is told the server is busy (managed mode) before any signature is checked. Before login a
 batch holds a single packet and the handshake frame is capped, so a compressed bomb is refused before it inflates.
 A player over their packet or byte rate is disconnected as a flood; in passthrough this only applies until the Login is through, and
-unreliable messages are dropped until then, since the meter and the Login check only see the reliable channel. Batches
-relayed without decompressing count by their size on the wire, since the opaque relay never inflates them, and
-nothing the backend sends is metered. Plugin transfer and action calls past `max_concurrent`, or to a draining or full
+unreliable messages are dropped until then, since the meter and the Login check only see the reliable channel.
+With a packet limit, Bifrost decodes player batches to count packets and reuses unchanged frames when compression matches.
+Only a zero packet limit allows opaque player relay, which counts bytes on the wire. Backend traffic is unmetered.
+Plugin transfer and action calls past `max_concurrent`, or to a draining or full
 backend, get `BUSY`.
 
 ## Backpressure

@@ -100,6 +100,8 @@ pub fn build(b: *std.Build) void {
         // Visibility alone only isolates shared libraries. rtc-zig and Iris
         // statically link Mbed TLS with different ABIs and allocators.
         const crypto = transport.link_objects.pop().?.other_step.root_module;
+        // Zig's fuzz runner does not provide Clang coverage callbacks for the bundled C library.
+        crypto.fuzz = false;
         if (ctx.rtc()) |rtc| isolateIrisTls(ctx, iris, rtc, crypto);
         for (crypto.link_objects.items) |obj| {
             const sources = obj.c_source_files;

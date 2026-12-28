@@ -21,7 +21,8 @@ test "a player that never logs in times out and frees its slot" {
     try backend.start(io, .{});
     defer backend.deinit();
     var proxy_config = try fixtures.config(&.{backend.address()});
-    proxy_config.login_timeout_ms = 300;
+    // Allow the backend handshake to finish before the login deadline closes the link.
+    proxy_config.login_timeout_ms = std.math.clamp(fixtures.connect_timeout_ms, 1_000, 3_000);
     var running: Running = undefined;
     try running.start(io, proxy_config, .{});
     defer running.deinit();
@@ -291,7 +292,14 @@ test "a login flood is throttled before any signature is checked" {
         connected += 1;
         try player.*.settings(bedrock.current_version);
     }
-    for (players) |player| try player.sendLogin("Steve", "2535400000000001", player.key);
+    // Signing between sends can spread the burst across several rate-limit windows in Debug.
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var requests: [players.len][]const u8 = undefined;
+    for (players, &requests) |player, *request| {
+        request.* = try player.loginRequest(arena.allocator(), "Steve", "2535400000000001", player.key);
+    }
+    for (players, requests) |player, request| try player.sendLoginRequest(request);
     try fixtures.eventually(io, Logins{ .running = &setup.running, .total = players.len }, Logins.settled);
 
     const stats = setup.running.proxy.stats.snapshot();

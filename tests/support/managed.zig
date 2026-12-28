@@ -122,10 +122,18 @@ pub const Player = struct {
         return (try Current.decodeBorrowed(packet.bytes, .{})).value.typed.play_status.status;
     }
 
-    // Signing ClientData with another key forges it
     pub fn sendLogin(self: *Player, name: []const u8, xuid: []const u8, client_data_signer: Ecdsa.KeyPair) !void {
-        const request = try sample.request(gpa, self.key, client_data_signer, name, xuid, std.Io.Clock.real.now(self.io).toSeconds());
+        const request = try self.loginRequest(gpa, name, xuid, client_data_signer);
         defer gpa.free(request);
+        try self.sendLoginRequest(request);
+    }
+
+    // Signing ClientData with another key forges it
+    pub fn loginRequest(self: *Player, allocator: std.mem.Allocator, name: []const u8, xuid: []const u8, client_data_signer: Ecdsa.KeyPair) ![]u8 {
+        return sample.request(allocator, self.key, client_data_signer, name, xuid, std.Io.Clock.real.now(self.io).toSeconds());
+    }
+
+    pub fn sendLoginRequest(self: *Player, request: []const u8) !void {
         const storage = try gpa.alloc(u8, request.len + 32);
         defer gpa.free(storage);
         try self.send(&.{try bedwire.auth.login.encodeLoginPacket(Current.protocol_number, storage, request, limits)});

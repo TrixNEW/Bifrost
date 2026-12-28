@@ -40,12 +40,6 @@ jobs:
       - if: runner.os == 'Linux'
         run: sh tools/setup-native.sh
       - if: runner.os == 'Windows'
-        id: native
-        uses: actions/cache@v4
-        with:
-          path: .deps/native
-          key: native-windows-2022-${{ runner.arch }}-${{ hashFiles('build.zig.zon', 'tools/setup-native.ps1') }}
-      - if: runner.os == 'Windows' && steps.native.outputs.cache-hit != 'true'
         run: powershell -ExecutionPolicy Bypass -File tools/setup-native.ps1
       - if: matrix.suite == 'debug'
         run: zig build test bench-test
@@ -72,12 +66,6 @@ jobs:
       - if: runner.os == 'Linux'
         run: sh tools/setup-native.sh
       - if: runner.os == 'Windows'
-        id: native
-        uses: actions/cache@v4
-        with:
-          path: .deps/native
-          key: native-windows-2022-${{ runner.arch }}-${{ hashFiles('build.zig.zon', 'tools/setup-native.ps1') }}
-      - if: runner.os == 'Windows' && steps.native.outputs.cache-hit != 'true'
         run: powershell -ExecutionPolicy Bypass -File tools/setup-native.ps1
       - run: zig build stress -Doptimize=ReleaseSafe -Dtransfer-report=true
       - run: zig build stress -Doptimize=ReleaseSafe

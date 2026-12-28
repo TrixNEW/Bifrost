@@ -49,7 +49,7 @@ jobs:
         run: zig build test bench-test -Doptimize=ReleaseFast
 
   stress:
-    needs: [test, bench-cli]
+    needs: format
     strategy:
       fail-fast: false
       matrix:

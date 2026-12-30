@@ -428,7 +428,9 @@ Existing connection, authentication, backend selection and transfer callback ord
 combat, interaction, dimension or respawn events are added: packet subscriptions remain the source for those
 notifications and avoid extra decoding or disabling the existing relay fast path. No network anomaly event is
 invented from unsupported measurements. A plugin logging more than 200 lines a second has the rest dropped until the
-next second, and the drop count is logged with its next line after that.
+next second, and the drop count is logged with its next line after that. The host copies admitted plugin lines
+into a shared 512-line queue. A background thread timestamps and writes them, reports overflow and drains
+the queue on unload. Plugin lines can therefore appear after a later host diagnostic.
 
 ### Attack protection
 

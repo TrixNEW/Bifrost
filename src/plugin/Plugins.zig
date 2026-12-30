@@ -173,6 +173,7 @@ commands: std.StringHashMapUnmanaged(Command) = .empty,
 pending_commands: std.ArrayList(PendingCommand) = .empty,
 queues: []Work.Queue,
 pool: ?*Pool = null,
+log_writer: ?*Log.PluginWriter = null,
 outstanding: std.atomic.Value(u32) = .init(0),
 messages: std.atomic.Value(u32) = .init(0),
 injection_bytes: std.atomic.Value(u32) = .init(0),
@@ -223,6 +224,7 @@ pub fn add(self: *Plugins, entry: abi.InitFn, library: ?Library) !void {
 
 /// Takes ownership of `library` only on success.
 pub fn load(self: *Plugins, entry: abi.InitFn, library: ?Library, manifest: ?*const Metadata) !void {
+    if (self.log_writer == null) self.log_writer = try Log.PluginWriter.start(self.gpa);
     try self.loaded.ensureUnusedCapacity(self.gpa, 1);
     const loaded = try self.gpa.create(Loaded);
     errdefer self.gpa.destroy(loaded);
@@ -388,6 +390,10 @@ pub fn unload(self: *Plugins) void {
         self.gpa.free(loaded.metadata.package);
         self.gpa.free(loaded.metrics);
         self.gpa.destroy(loaded);
+    }
+    if (self.log_writer) |writer| {
+        writer.stop(self.gpa);
+        self.log_writer = null;
     }
     // Plugin threads compare against this until their shutdown returns
     self.admission = null;
@@ -2278,4 +2284,67 @@ test "backend health queries validate indices and stay on the player's worker" {
     try testing.expectEqual(@as(usize, 1), state.calls);
     plugins.handles.release(first);
     try testing.expectEqual(abi.Status.stale_handle, api.backend_health(api.context, first, 0, &health));
+}
+
+test "alert burst benchmark" {
+    if (@import("builtin").mode != .fast) return error.SkipZigTest;
+    const Wake = struct {
+        event: std.Io.Event = .unset,
+        calls: usize = 0,
+        fn notify(ctx: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.calls += 1;
+            self.event.set(testing.io);
+        }
+    };
+    Probe.reset();
+    const gpa = std.heap.smp_allocator;
+    var plugins: Plugins = try .init(gpa, &.{}, .{});
+    defer plugins.deinit();
+    try plugins.add(Probe.first, null);
+    const host = Probe.seen_host.?;
+    var wake: Wake = .{};
+    plugins.attachWorker(0, .{ .context = &wake, .call = Wake.notify });
+    var samples: [10_000]u64 = undefined;
+    for ([_]usize{ 200, 1000, 10_000, 10_000 }) |n| {
+        wake.calls = 0;
+        const start = clock.ns(testing.io);
+        var i: usize = 0;
+        while (i < n) {
+            const player = try plugins.handles.acquire(gpa, .{ .context = &wake, .link = 1, .transfer = routedTransfer });
+            for (0..@min(n - i, 200)) |_| {
+                const before = clock.ns(testing.io);
+                try testing.expectEqual(abi.Status.ok, host.send_message(host.context, player, .of("Lumos: Mallory failed Reach (raw) dist=3.250")));
+                samples[i] = clock.ns(testing.io) - before;
+                i += 1;
+            }
+            try testing.expect(wake.event.isSet());
+            wake.event.reset();
+            plugins.handles.release(player);
+            plugins.drain(0, testing.io, null);
+            try testing.expectEqual(0, plugins.messages.load(.monotonic));
+        }
+        const elapsed = clock.ns(testing.io) - start;
+        std.mem.sort(u64, samples[0..n], {}, std.sort.asc(u64));
+        std.debug.print("alerts={d} elapsed_us={d} p95_ns={d} p99_ns={d} wakes={d} remaining={d}\n", .{ n, elapsed / 1000, samples[n * 95 / 100], samples[n * 99 / 100], wake.calls, plugins.messages.load(.monotonic) });
+    }
+    const cpu = std.Io.Clock.cpu_process;
+    const begin = cpu.now(testing.io).nanoseconds;
+    const start_ns = clock.ns(testing.io);
+    for (0..100) |_| {
+        const player = try plugins.handles.acquire(gpa, .{ .context = &wake, .link = 1, .transfer = routedTransfer });
+        for (0..200) |_| try testing.expectEqual(abi.Status.ok, host.send_message(host.context, player, .of("Lumos: Mallory failed Reach")));
+        wake.event.reset();
+        plugins.handles.release(player);
+        plugins.drain(0, testing.io, null);
+        try testing.io.sleep(.fromMilliseconds(10), .awake);
+    }
+    const idle = cpu.now(testing.io).nanoseconds;
+    const active_ms = (clock.ns(testing.io) - start_ns) / std.time.ns_per_ms;
+    try testing.io.sleep(.fromSeconds(1), .awake);
+    const end = cpu.now(testing.io).nanoseconds;
+    try testing.expectEqual(0, plugins.messages.load(.monotonic));
+    try testing.expectEqual(plugins.handles.slots.items.len, plugins.handles.free.items.len);
+    try testing.expect(!wake.event.isSet());
+    std.debug.print("sustained=20000 elapsed_ms={d} cpu_us={d} idle_1s_cpu_us={d} reusable_slots={d} live_messages=0\n", .{ active_ms, @divTrunc(idle - begin, 1000), @divTrunc(end - idle, 1000), plugins.handles.free.items.len });
 }

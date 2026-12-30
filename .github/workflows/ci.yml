@@ -27,6 +27,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, windows-2022]
+        suite: [debug, release]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
@@ -40,14 +41,15 @@ jobs:
         run: sh tools/setup-native.sh
       - if: runner.os == 'Windows'
         run: powershell -ExecutionPolicy Bypass -File tools/setup-native.ps1
-      - run: zig build test bench-test
-      - run: zig build test bench-test -Doptimize=ReleaseSafe
-      - run: zig build test bench-test -Doptimize=ReleaseFast
-      - if: runner.os == 'Linux'
-        run: zig build fuzz-test --fuzz=1M
+      - if: matrix.suite == 'debug'
+        run: zig build test bench-test
+      - if: matrix.suite == 'release'
+        run: zig build test bench-test -Doptimize=ReleaseSafe
+      - if: matrix.suite == 'release'
+        run: zig build test bench-test -Doptimize=ReleaseFast
 
   stress:
-    needs: test
+    needs: format
     strategy:
       fail-fast: false
       matrix:
@@ -79,3 +81,4 @@ jobs:
           version: 0.17.0
       - run: sh tools/setup-native.sh
       - run: zig build bench -- --help
+      - run: zig build fuzz-test --fuzz=1M

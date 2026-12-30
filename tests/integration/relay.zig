@@ -82,16 +82,21 @@ test "players keep their own link while others come and go" {
     defer backend.deinit();
     var proxy_config = try fixtures.config(&.{backend.address()});
     proxy_config.max_players = 64;
-    // 24 dials at once each sign and verify P-384, which Debug builds do about 150 times slower
+    // 24 dials each sign and verify P-384, which Debug builds do about 150 times slower
     proxy_config.connect_timeout_ms = 30_000;
+    var players: [24]Player = undefined;
+    // The first player waits for every remaining dial before sending its first packet.
+    proxy_config.login_timeout_ms = @max(proxy_config.login_timeout_ms, players.len * fixtures.connect_timeout_ms);
     var running: Running = undefined;
     try running.start(io, proxy_config, .{});
     defer running.deinit();
 
-    var players: [24]Player = undefined;
-    for (&players) |*player| player.* = try .connect(io, running.address());
-    var alive: usize = players.len;
+    var alive: usize = 0;
     defer for (players[0..alive]) |*player| player.deinit();
+    for (&players) |*player| {
+        player.* = try .connect(io, running.address());
+        alive += 1;
+    }
 
     var tags: [players.len][16]u8 = undefined;
     for (0..3) |_| {

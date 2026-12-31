@@ -235,7 +235,7 @@ pub fn swapUpstream(self: *Managed, next: Upstream) Upstream {
 }
 
 pub fn deliver(self: *Managed, ends: Ends, packets: []const []const u8) !usize {
-    var batch = self.newBatch(ends, true);
+    var batch = self.newBatch(ends, true, null);
     errdefer batch.discard();
     var arena: std.heap.ArenaAllocator = .init(self.gpa);
     defer arena.deinit();
@@ -273,10 +273,10 @@ fn idSwap(self: *const Managed) ?self_id.Swap {
     return if (self.transferred and ids.active()) ids else null;
 }
 
-fn newBatch(self: *Managed, ends: Ends, to_player: bool) Batch {
+fn newBatch(self: *Managed, ends: Ends, to_player: bool, now_ms: ?u64) Batch {
     var batch: Batch = .{ .managed = self, .ends = ends, .to_player = to_player };
     const hooks = self.shared.hooks orelse return batch;
-    if (hooks.plugins.tracking.player) self.gameplay.now_ms = clock.ms(ends.io);
+    if (hooks.plugins.tracking.player) self.gameplay.now_ms = now_ms orelse clock.ms(ends.io);
     if (hooks.plugins.packetTable(if (to_player) .from_backend else .from_player)) |table| {
         if (self.player.state != .in_game or table.in_game) batch.table = table;
     }
@@ -304,6 +304,8 @@ const Batch = struct {
             defer span.end();
             packet = try swap.apply(shared.translated.allocator(), kind, packet, protocolLimits()) orelse packet;
         };
+        // Only this call can borrow the validator's decode. A replacement or ID rewrite changes its input.
+        var validated: ?protocol.BorrowedEnvelope = null;
         if (self.table) |table| {
             const in_game = self.managed.player.state == .in_game;
             if (table.wants(id, in_game)) {
@@ -317,15 +319,19 @@ const Batch = struct {
                     .in_game = in_game,
                     .slow_ns = hooks.plugins.options.slow_callback_ns,
                 };
-                switch (Packets.run(table, call, id, packet, shared.scratch, Checker{ .managed = self.managed, .to_player = self.to_player })) {
+                const checker: Checker = .{ .managed = self.managed, .to_player = self.to_player, .validated = &validated };
+                switch (Packets.run(table, call, id, packet, shared.scratch, checker)) {
                     .pass => {},
                     .cancel => return null,
-                    .replace => |replacement| packet = try shared.translated.allocator().dupe(u8, replacement),
+                    .replace => |replacement| {
+                        packet = try shared.translated.allocator().dupe(u8, replacement);
+                        validated = null;
+                    },
                 }
             }
         }
         if (!self.to_player and kind == .command_request) if (shared.hooks) |hooks| if (hooks.plugins.hasCommands()) command: {
-            const envelope = try decode(packet);
+            const envelope = validated orelse try decode(packet);
             // A split-screen guest shares the host's handle and XUID, so its commands go to the backend
             if (envelope.header.sender_subclient != 0) break :command;
             const request = try typed(envelope, .command_request);
@@ -339,9 +345,16 @@ const Batch = struct {
             }
         };
         if (self.to_player) {
-            try self.managed.sentToPlayer(kind, packet);
-        } else if (ids) |swap| {
-            packet = try swap.apply(shared.translated.allocator(), kind, packet, protocolLimits()) orelse packet;
+            try self.managed.sentToPlayer(kind, packet, validated);
+        } else {
+            if (ids) |swap| if (try swap.apply(shared.translated.allocator(), kind, packet, protocolLimits())) |translated| {
+                packet = translated;
+                validated = null;
+            };
+            if (Gameplay.fromPlayer(kind) and self.managed.tracking().player) {
+                if (validated == null) validated = decode(packet) catch null;
+                if (validated) |decoded| self.managed.gameplay.reported(decoded);
+            }
         }
         shared.batch[self.count] = packet;
         self.count += 1;
@@ -389,6 +402,7 @@ const Batch = struct {
 const Checker = struct {
     managed: *Managed,
     to_player: bool,
+    validated: *?protocol.BorrowedEnvelope,
 
     pub fn permits(self: Checker, packet_type: abi.PacketType) bool {
         const id = Current.packetId(Packets.Decoded.kind(packet_type) orelse return false) orelse return false;
@@ -401,10 +415,9 @@ const Checker = struct {
     }
 
     pub fn valid(self: Checker, bytes: []const u8) bool {
-        const header = protocol.packet.decode(bytes, .{ .max_packet_bytes = limits.max_packet_bytes }) catch return false;
-        if (!admits(self.managed.player.state, if (self.to_player) .server else .client, header.header.packet_id)) return false;
-        if (Current.packetKind(header.header.packet_id) == null) return true;
-        _ = Current.decodeBorrowed(bytes, protocolLimits()) catch return false;
+        const packet = Managed.decode(bytes) catch return false;
+        if (!admits(self.managed.player.state, if (self.to_player) .server else .client, packet.header.packet_id)) return false;
+        self.validated.* = packet;
         return true;
     }
 };
@@ -434,7 +447,10 @@ pub fn inject(self: *Managed, ends: Ends, target: abi.PacketTarget, packet: []co
     switch (target) {
         .player => {
             try self.sendToPlayer(ends, &.{packet});
-            try self.sentToPlayer(kind, packet);
+            // Injections bypass newBatch, so a setback needs its own delivery time.
+            const tracked = self.tracking();
+            if (tracked.player and Gameplay.fromBackend(kind, tracked)) self.gameplay.now_ms = clock.ms(ends.io);
+            try self.sentToPlayer(kind, packet, null);
         },
         .backend => {
             try self.upstream.send(self.upstreamContext(ends, ends.backend orelse return error.BackendClosed), &.{packet});
@@ -459,11 +475,11 @@ fn tracking(self: *const Managed) Gameplay.Tracking {
 }
 
 // Proxy state follows what was delivered, after plugins had their say
-fn sentToPlayer(self: *Managed, kind: ?protocol.PacketKind, packet: []const u8) !void {
+fn sentToPlayer(self: *Managed, kind: ?protocol.PacketKind, packet: []const u8, validated: ?protocol.BorrowedEnvelope) !void {
     const client = ClientState.tracks(kind);
     const gameplay = Gameplay.fromBackend(kind, self.tracking());
     if (kind != .change_dimension and !client and !gameplay) return;
-    const decoded = decode(packet) catch |err| {
+    const decoded = validated orelse decode(packet) catch |err| {
         if (kind == .change_dimension) return err;
         if (client) self.client_state.untracked = true;
         return;
@@ -481,7 +497,6 @@ fn sentToPlayer(self: *Managed, kind: ?protocol.PacketKind, packet: []const u8) 
 }
 
 fn sentToBackend(self: *Managed, kind: ?protocol.PacketKind, packet: []const u8) !?bedwire.State {
-    if (Gameplay.fromPlayer(kind) and self.tracking().player) if (decode(packet)) |decoded| self.gameplay.reported(decoded) else |_| {};
     switch (kind orelse return null) {
         .request_chunk_radius => {
             const request = try typed(try decode(packet), .request_chunk_radius);
@@ -576,18 +591,20 @@ pub fn fromPlayer(self: *Managed, ends: Ends, payload: []const u8) !void {
     if (self.relayable(.from_player)) if (ends.backend) |client| {
         if (self.player.canRelayTo(&self.upstream.session)) {
             // Nothing was inflated here, so the limit counts what came off the wire
-            try self.charge(ends, payload.len);
+            try self.charge(ends, payload.len, clock.ms(ends.io));
             if (try relay(&self.player, &self.upstream.session, client, ends.stats, .bytes_to_backend, payload)) return relayed(ends.stats, payload);
         } else ends.stats.bump(.managed_relay_incompatible, 1);
     };
     ends.stats.bump(.managed_decoded_batches, 1);
     ends.stats.bump(.managed_decoded_bytes, payload.len);
     const span = trace.zone(@src(), "bedwire ingest");
-    var packets = try self.player.ingest(payload);
+    // Peer.next lends the frame through this call. Queued packets are copied before it returns.
+    var packets = try self.player.ingestBorrowed(payload);
     span.end();
     defer packets.deinit();
-    try self.charge(ends, packets.reader.bytes.len);
-    if (self.player_phase == .ready) return self.relayFromPlayer(ends, &packets, payload);
+    const now_ms = clock.ms(ends.io);
+    try self.charge(ends, packets.reader.bytes.len, now_ms);
+    if (self.player_phase == .ready) return self.relayFromPlayer(ends, &packets, payload, now_ms);
 
     // Bedwire allows one packet per batch until the login is through
     const packet = packets.next() orelse return error.MalformedBatch;
@@ -603,8 +620,8 @@ pub fn fromPlayer(self: *Managed, ends: Ends, payload: []const u8) !void {
     }
 }
 
-fn charge(self: *Managed, ends: Ends, bytes: usize) !void {
-    if (self.inbound.take(clock.ms(ends.io), bytes)) return;
+fn charge(self: *Managed, ends: Ends, bytes: usize, now_ms: u64) !void {
+    if (self.inbound.take(now_ms, bytes)) return;
     ends.stats.bump(.player_floods, 1);
     return error.Flooding;
 }
@@ -622,7 +639,7 @@ pub fn fromBackend(self: *Managed, ends: Ends, payload: []const u8) !void {
     ends.stats.bump(.managed_decoded_batches, 1);
     ends.stats.bump(.managed_decoded_bytes, payload.len);
     const span = trace.zone(@src(), "bedwire ingest");
-    var packets = try self.upstream.session.ingest(payload);
+    var packets = try self.upstream.session.ingestBorrowed(payload);
     span.end();
     defer packets.deinit();
     if (self.upstream.phase == .ready) return self.relayFromBackend(ends, &packets, payload);
@@ -637,7 +654,7 @@ pub fn fromBackend(self: *Managed, ends: Ends, payload: []const u8) !void {
         .wants_login => if (!self.admission_pending and self.player_phase == .ready) try self.loginUpstream(&self.upstream, ctx),
         .logged_in => {
             defer self.early.clear(self.gpa);
-            var batch = self.newBatch(ends, false);
+            var batch = self.newBatch(ends, false, null);
             errdefer batch.discard();
             var next_state: ?bedwire.State = null;
             for (self.early.items()) |bytes| {
@@ -706,11 +723,10 @@ fn authenticate(self: *Managed, ends: Ends, packet: bedwire.Packet) !void {
     self.client_data = client_data;
 }
 
-fn relayFromPlayer(self: *Managed, ends: Ends, packets: *bedwire.Packets, frame: []const u8) !void {
+fn relayFromPlayer(self: *Managed, ends: Ends, packets: *bedwire.Packets, frame: []const u8, now: u64) !void {
     var next_state: ?bedwire.State = null;
-    var batch = self.newBatch(ends, false);
+    var batch = self.newBatch(ends, false, now);
     errdefer batch.discard();
-    const now = clock.ms(ends.io);
     var total: usize = 0;
     var intact = true;
     while (packets.next()) |packet| {
@@ -801,7 +817,7 @@ test "duplicate dimension acknowledgments cannot skip the target handoff" {
 fn relayFromBackend(self: *Managed, ends: Ends, packets: *bedwire.Packets, frame: []const u8) !void {
     var start_game = false;
     var kicked = false;
-    var batch = self.newBatch(ends, true);
+    var batch = self.newBatch(ends, true, null);
     errdefer batch.discard();
     var arena: std.heap.ArenaAllocator = .init(self.gpa);
     defer arena.deinit();
@@ -1157,7 +1173,8 @@ test "entity tracking alone keeps player batches on the opaque relay" {
 
 test "typed plugin fields respect session phase and packet direction" {
     var managed: Managed = .{ .gpa = std.testing.allocator, .shared = undefined, .player = undefined, .upstream = undefined, .early = .init(0, 0, null) };
-    var checker: Checker = .{ .managed = &managed, .to_player = false };
+    var validated: ?protocol.BorrowedEnvelope = null;
+    var checker: Checker = .{ .managed = &managed, .to_player = false, .validated = &validated };
     managed.player.state = .resource_packs;
     try std.testing.expect(!checker.permits(.text));
     managed.player.state = .spawn_ready;

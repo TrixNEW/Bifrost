@@ -191,12 +191,19 @@ Check `BIFROST_HOST_HAS(host, send_packet)` before calling
 managed mode, and is available from worker callbacks, task threads and plugin-owned threads after initialization.
 
 `bytes` is one complete packet with its canonical Bedrock header, at most 131072 bytes. Text and PlayerSkin in either
-direction, ToastRequest, NetworkStackLatency, UpdateBlock, SetActorData, InventorySlot, ModalFormRequest with valid JSON up to 64 KiB and player-type CorrectPlayerMovePrediction with finite values to players,
-ScriptMessage to the backend and nonnegative RequestChunkRadius to the backend are supported. Both sub-client indices must be zero. A latency marker sent from inside a backend packet hook leaves
+direction, ScriptMessage and nonnegative RequestChunkRadius to the backend, and the following packets to players are supported.
+
+- ToastRequest, NetworkStackLatency, UpdateBlock, SetActorData and InventorySlot
+- ModalFormRequest with valid JSON up to 64 KiB
+- Player-type CorrectPlayerMovePrediction with finite values
+- MovePlayer in reset (1, called respawn in protocol-zig) or teleport (2) mode with finite position, pitch, yaw and head yaw
+
+Both sub-client indices must be zero. A latency marker sent from inside a backend packet hook leaves
 after the batch holding that packet on the same ordered channel, so its echo shows the client has received everything before it.
 The client's echo travels to the backend like any other packet; a plugin that owns the marker should cancel it in a player packet hook.
 Validation uses the managed session's `Current` protocol profile. Unsupported IDs, login/handshake/resource-pack
-packets and world/entity packets are refused. The supported packets contain no entity IDs to translate; backend
+packets and unlisted world/entity packets are refused. Use client-visible runtime IDs for player-bound injections,
+including MovePlayer's player and mount IDs. Bifrost sends them without translation. Backend
 radius injection also updates the radius Bifrost replays during transfers. Use protocol-zig to encode raw packets in Zig, or encode modified
 fields into a callback's replacement buffer in C++ before submitting it. Input bytes are copied before return.
 
@@ -327,8 +334,8 @@ libdatachannel, which takes its lock briefly.
 API revision 3 adds `player_gameplay`, `find_entity` and `list_entities`. Bifrost is a proxy: it has no world, no
 physics and no say in the game, so everything here is what it saw on the wire, never authoritative state. Tracking is
 off unless a loaded plugin declares `BIFROST_CAPABILITY_GAMEPLAY` (the player) or `BIFROST_CAPABILITY_ENTITIES`
-(other entities). The listed packets are then decoded once more, about 50 to 90 ns each. With more than one
-backend every batch is already decoded for transfers, so that is the whole cost. With a single backend, in-game
+(other entities). Tracking can reuse the decoded packet from a validated hook when its bytes are unchanged.
+With multiple backends Bifrost already reads every batch for transfers. With a single backend, in-game
 player batches can otherwise skip decoding entirely, and so can backend batches when `[transfer] external = true`
 (otherwise they're read for Transfer packets); `GAMEPLAY` gives that up in both directions and `ENTITIES` only for
 backend batches, which cost a quarter to a third of managed echo throughput in the plugin relay benchmark. With
@@ -350,8 +357,8 @@ anything, and a field is cleared rather than kept when it can no longer be trust
 | `ATTRIBUTES` | `attributes`, `attributes_available` | `UpdateAttributes` for the player, for the eight vanilla names in `bifrost_attribute_kind` |
 | `EFFECTS` | `effects`, a 256-bit set of effect ids | `MobEffect` adds and removes for the player |
 
-`position_source` says who last set the position. `BACKEND` is where the backend put the player; `CLIENT` is where
-the client says it is, which a server-authoritative backend may still reject. After a backend teleport, dimension
+`position_source` describes the packet direction. `BACKEND` includes positions sent to the player by plugins.
+`CLIENT` is the position the client reports, which a server-authoritative backend may still reject. After a teleport, reset, dimension
 change or transfer, `teleport_pending` is 1 and client reports are ignored until the client handles the teleport,
 acknowledges the dimension or finishes the transfer sync. Bedrock player positions are at eye height.
 `sampled_at_ms` and `position_at_ms` use the awake clock, so their difference is the age of the position.
@@ -376,9 +383,8 @@ Not provided, and why:
   queries should ask the backend.
 - Bounding boxes, entity attributes, metadata and velocity. They live in actor metadata that Bifrost would have to
   decode on every `SetActorData`; nothing reads them today.
-- Setbacks and forced movement. With server-authoritative movement the backend owns the position. A `MovePlayer` from
-  the proxy would teleport the client while the backend still has it elsewhere, so the backend corrects it straight
-  back, and around transfers or dimension changes it can strand the client. Corrections belong to the backend.
+- Authoritative movement. Injecting `MovePlayer` changes the client's view. The backend still owns the position
+  and can override the setback. Avoid sending setbacks during dimension changes.
 - Backend integration. Authoritative positions, world queries and corrections need a protocol a backend implements,
   and no Bifrost backend counterpart exists yet, so none is defined. The intended contract: an optional, versioned
   channel per backend connection; requests are asynchronous with bounded per-player and global queues, answered on
@@ -456,12 +462,11 @@ its older session, which sees `PLAYER_DISCONNECTED` as usual.
   takes the proxy with it.
 - Packet hooks, commands, messages and injection need managed mode. Passthrough only gets events, player
   information, networking snapshots and the transport-level disconnect.
-- Typed fields cover Text and RequestChunkRadius. Injection also accepts PlayerSkin either way, ToastRequest, NetworkStackLatency, UpdateBlock, SetActorData, InventorySlot, ModalFormRequest and CorrectPlayerMovePrediction to players and ScriptMessage to backends. Other packets are raw bytes.
+- Typed fields cover Text and RequestChunkRadius. See [packet injection](#packet-injection) for supported raw packets and directions.
 - Every hook, command or tracking capability that needs in-game batches turns off the opaque relay for that
   direction, and with more than one backend every batch is decoded anyway for transfers, as is every backend batch
-  while `[transfer] external = false`. A decoded batch that
-  no hook, command or ID translation changed still goes out as the frame it arrived in, so it pays for the
-  inflate but not for encoding and compressing again.
+  while `[transfer] external = false`. When both sessions are compatible, an unchanged batch can reuse its
+  original frame. A different compression threshold at the destination can still require compression.
 - `run` callbacks share one pool of `[limits] plugin_task_threads` threads (128 tasks in total, 32 per plugin), so a blocking
   task delays everyone's.
 - Player-side networking rates, jitter, duplicate, out-of-order and anomaly counts are not available.

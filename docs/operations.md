@@ -33,6 +33,9 @@ the proxy-wide `max_players` limit on hostname dials while they unwind. A stalle
 backends on their regular health check schedule. Shutdown waits for outstanding lookups to exit.
 See [Backend addresses](backends.md#backend-addresses) for Calagopus Tundra port forwarding.
 
+RakNet players (`[raknet] bind`) need that one UDP port forwarded. All of them share a socket, so raise
+`net.core.rmem_max` to 4 MiB or more on Linux when `bifrost_raknet_retransmitted_datagrams_total` climbs under load.
+
 ## Console
 
 Bifrost reads commands from its standard input, which is where Pterodactyl's console and `docker attach` type.

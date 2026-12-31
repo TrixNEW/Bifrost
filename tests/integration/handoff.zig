@@ -568,6 +568,12 @@ test "eight players moving at once keep transfer time and memory flat" {
             for (players) |player| player.pump() catch |err| if (err != error.NoMessage) return err;
         } else return error.WaitTimedOut;
         durations[round - 1] = @intCast(started.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds());
+        // The counter moves just before a link lets go of its transfer, and until then it refuses the next one
+        for (players) |player| {
+            player.timeout_ms = 5_000;
+            try player.echo("settled");
+            player.timeout_ms = 2;
+        }
         if (round == warm_up) settled = counting.liveBytes();
     }
     const stats = rig.stats();

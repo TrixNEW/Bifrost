@@ -110,7 +110,7 @@ pub fn create(host: Host, target: Backend.Id, backend: *const Backend, epoch: St
     };
     errdefer self.world.deinit();
     errdefer self.upstream.deinit();
-    try self.dial.start(host.io, host.hostname_dials, host.transport, target, backend, if (backend.transport == .nethernet) host.notify else host.local_notify);
+    try self.dial.start(host.io, host.hostname_dials, host.transport, target, backend, if (backend.transport.isIris()) host.local_notify else host.notify);
     errdefer self.cancelTasks(host.io);
     try self.armTimer(host);
     host.stats.bump(.transfers_started, 1);
@@ -224,8 +224,9 @@ fn receive(self: *Transfer, host: Host, frame: []const u8) !void {
     var buffer: [64]u8 = undefined;
     if (self.upstream.phase != .ready) {
         const packet = packets.next() orelse return error.MalformedBatch;
-        switch (try self.upstream.receive(packet)) {
+        switch (try self.upstream.receive(self.context(host), packet)) {
             .wants_login => return host.managed.loginUpstream(&self.upstream, ctx),
+            .encrypted => return,
             // The player already has its LoginSuccess, the rest of the batch still counts
             .logged_in => {
                 self.seen.logged_in = true;

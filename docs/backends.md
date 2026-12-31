@@ -1,6 +1,7 @@
 # Backend support
 
-Bifrost reaches every backend over NetherNet, the same way a player does. A backend needs:
+Bifrost reaches a backend over NetherNet unless its `transport` says otherwise, the same way a player does. A
+NetherNet backend needs:
 
 1. **HTTP signaling.** `POST /v1/join/<id>` with an `application/sdp` offer on the address in `[[backend]]`,
    answered with the SDP answer, as vanilla servers do. Bifrost uses a random decimal `<id>`. `GET /v1/join`
@@ -20,6 +21,22 @@ Bifrost reaches every backend over NetherNet, the same way a player does. A back
 Without the third point, a backend that checks the Login against the transport identity (gophertunnel and
 Quark v6 both do for Xbox logins) turns every proxied player away. That is deliberate: the check is what stops a
 replayed Login, and Bifrost doesn't try to work around it.
+
+## RakNet backends
+
+`transport = "raknet"` is for servers that only speak RakNet, such as PocketMine-MP. It needs managed sessions,
+which run Bedrock's encryption that RakNet itself lacks. The backend has to:
+
+- speak RakNet protocol 11 and Bifrost's Minecraft version on the UDP port in `address`. Its server list answer is
+  the health check and supplies the player count;
+- accept a Login signed by the proxy key. A server without proxy trust only takes it with its Xbox check off
+  (`xbox-auth=off` in PocketMine-MP), and then **anyone who can reach that port joins as anyone**, so only Bifrost
+  may be able to reach it;
+- either answer the Login with the usual encryption handshake, or have encryption off and `encryption = false` set
+  here. A backend that doesn't match the setting refuses every login.
+
+`identity_key` pins the key the backend signs that handshake with. PocketMine-MP makes a new one every start, so it
+can't be pinned. Without a pin the connection is encrypted but not authenticated: use a private network.
 
 ## Backend addresses
 

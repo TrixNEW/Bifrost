@@ -5,6 +5,7 @@ const Dial = @import("../backend/Dial.zig");
 const Router = @import("../backend/Router.zig");
 const NetherNet = @import("../net/NetherNet.zig");
 const Peer = @import("../net/Peer.zig");
+const RakNet = @import("../net/RakNet.zig");
 const Observer = @import("../protocol/Observer.zig");
 const Managed = @import("../session/Managed.zig");
 const Transfer = @import("../transfer/Transfer.zig");
@@ -104,7 +105,7 @@ misbehaved: bool = false,
 published: abi.PlayerState = .{},
 authentication: abi.AuthenticationState = .pending,
 network_rates: Network.Rates = .{},
-network_backend: ?*NetherNet.Connection = null,
+network_backend: usize = 0,
 // Can't free the link while it's still on the ready stack
 queued: std.atomic.Value(bool) = .init(false),
 queued_ns: if (@import("builtin").is_test) u64 else void = undefined,
@@ -126,15 +127,15 @@ end_error: ?anyerror = null,
 
 const max_name_len = 32;
 
-/// The link only owns `connection` once `watch` runs.
-pub fn create(env: *const Env, connection: *NetherNet.Connection, address: std.Io.net.IpAddress) !*Link {
+/// The link only owns `peer` once `watch` runs.
+pub fn create(env: *const Env, peer: Peer, address: std.Io.net.IpAddress) !*Link {
     const self = try env.gpa.create(Link);
     errdefer env.gpa.destroy(self);
-    const managed = if (env.managed) |shared| try Managed.create(env.gpa, shared, address, env.pending_packets, env.pending_bytes) else null;
+    const managed = if (env.managed) |shared| try Managed.create(env.gpa, shared, peer.security(), address, env.pending_packets, env.pending_bytes) else null;
     errdefer if (managed) |m| m.destroy();
     self.* = .{
         .env = env,
-        .session = .init(connection),
+        .session = peer,
         .address = address,
         .pending = .init(env.pending_packets, env.pending_bytes, env.budget),
         .observer = if (env.observer_pool) |pool| try Observer.init(pool, env.player_bytes_per_second) else null,
@@ -233,8 +234,8 @@ pub fn connect(self: *Link) !void {
         self.occupied = id;
         self.dial_started_ns = clock.ns(self.env.io);
         const backend = self.env.router.get(id);
-        self.dial.start(self.env.io, self.env.hostname_dials, self.env.transport, id, backend, if (backend.transport == .nethernet) Scheduler.linkNotify(self) else Scheduler.localNotify(self)) catch |err| {
-            if (backend.transport != .nethernet) {
+        self.dial.start(self.env.io, self.env.hostname_dials, self.env.transport, id, backend, if (backend.transport.isIris()) Scheduler.localNotify(self) else Scheduler.linkNotify(self)) catch |err| {
+            if (backend.transport.isIris()) {
                 self.env.stats.bump(.backend_failures, 1);
                 self.env.router.dialFailed(self.env.io, id);
                 self.vacate();
@@ -275,7 +276,7 @@ pub fn forwardToBackend(self: *Link, message: NetherNet.Message) !void {
         managed.fromPlayer(self.ends(), payload) catch |err| {
             // A send can find the old backend gone before reading it does
             if (self.backend) |*backend| if (!backend.connected() and self.orphan(err)) return;
-            if (managed.identity == null and managed.player_phase == .login) self.authentication = if (err == error.OutOfMemory or err == error.ServerBusy) .unavailable else .rejected;
+            if (managed.identity == null and (managed.player_phase == .login or managed.player_phase == .handshake)) self.authentication = if (err == error.OutOfMemory or err == error.ServerBusy) .unavailable else .rejected;
             return err;
         };
         if (!self.announced) if (managed.identity) |identity| {
@@ -349,12 +350,15 @@ pub fn networkStats(self: *Link, target: abi.PacketTarget, out: *abi.NetworkStat
                 out.* = Network.snapshot(backend, now_ms);
                 return .ok;
             }
-            if (self.network_backend != backend.connection.nethernet) {
-                self.network_backend = backend.connection.nethernet;
+            if (self.network_backend != backend.token()) {
+                self.network_backend = backend.token();
                 self.network_rates = .{};
             }
             out.* = Network.snapshot(backend, now_ms);
-            self.network_rates.sample(.of(backend.connection.nethernet), out);
+            self.network_rates.sample(switch (backend.connection) {
+                .iris => unreachable,
+                inline else => |connection| .of(connection),
+            }, out);
         },
         else => return .invalid_argument,
     }
@@ -651,14 +655,8 @@ fn discard(self: *Link, peer: *Peer) void {
 fn pause(self: *Link) void {
     if (self.backlogged_since_ms != null) return;
     self.backlogged_since_ms = clock.ms(self.env.io);
-    self.backlog_outstanding = outstanding(&self.session.?);
+    self.backlog_outstanding = self.session.?.outstanding();
     self.env.stats.bump(.backlog_pauses, 1);
-}
-
-// SCTP takes whole messages from the send queue, so on a slow link only the unacknowledged count shows each ack
-fn outstanding(session: *Peer) usize {
-    if (@hasDecl(NetherNet.Connection, "outstandingAmount")) return session.connection.nethernet.outstandingAmount();
-    return session.buffered() +| session.connection.nethernet.unackedAmount();
 }
 
 fn stalled(self: *Link) bool {
@@ -696,7 +694,7 @@ pub fn checkDeadlines(self: *Link, now_ms: u64) void {
     if (self.backlogged_since_ms) |since| {
         // The backend can be gone by now, and then nothing else clears a stamp the player has since caught up on
         if (now_ms -| since >= deadlines.slow_player_ms and self.playerBacklogged()) {
-            const left = outstanding(session);
+            const left = session.outstanding();
             const delivered = self.backlog_outstanding -| left;
             // Before play nothing goes stale while the player waits and each stage has its own deadline, so a slow
             // link that keeps delivering only has to beat that, not keep up
@@ -705,7 +703,7 @@ pub fn checkDeadlines(self: *Link, now_ms: u64) void {
                 self.backlog_outstanding = left;
             } else {
                 self.env.stats.bump(.slow_players, 1);
-                log.info("{f} didn't drain {d} queued bytes to half in {f}: {d} delivered meanwhile, {d} unacknowledged", .{ self.who(), session.buffered(), Log.elapsed(now_ms -| since), delivered, session.connection.nethernet.unackedAmount() });
+                log.info("{f} didn't drain {d} queued bytes to half in {f}: {d} delivered meanwhile, {d} unacknowledged", .{ self.who(), session.buffered(), Log.elapsed(now_ms -| since), delivered, session.unacked() });
                 self.ending("connection too slow to keep up", null);
                 _ = self.disconnect("Connection too slow");
                 return;
@@ -809,7 +807,11 @@ fn adopt(self: *Link, result: Dial.Result) void {
         self.env.stats.bump(.backend_failures, 1);
         if (err == error.Canceled) return self.closeSession();
         const warn = if (self.env.router.health) |health| health.warnDial(self.backend_id, clock.ms(self.env.io)) else true;
-        const reason = if (backend.transport == .nethernet) NetherNet.describe(err) else @tagName(backend.transport);
+        const reason = switch (backend.transport) {
+            .nethernet => NetherNet.describe(err),
+            .raknet => RakNet.describe(err),
+            else => @tagName(backend.transport),
+        };
         if (warn)
             backend_log.warn("Can't reach {f}: {s} ({t}, {f})", .{ backend.*, reason, err, took })
         else

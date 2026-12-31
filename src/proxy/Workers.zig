@@ -4,6 +4,8 @@ const Config = @import("../config/Config.zig");
 const Health = @import("../backend/Health.zig");
 const NetherNet = @import("../net/NetherNet.zig");
 const Listener = @import("../net/Listener.zig");
+const Peer = @import("../net/Peer.zig");
+const RakNet = @import("../net/RakNet.zig");
 const Observer = @import("../protocol/Observer.zig");
 const proxy_key = @import("../session/proxy_key.zig");
 const Admission = @import("Admission.zig");
@@ -32,6 +34,7 @@ budget: Budget,
 health: Health,
 transport: NetherNet,
 listener: ?*Listener = null,
+raknet: ?*RakNet.Listener = null,
 proxies: []*Proxy,
 next_proxy: std.atomic.Value(usize) = .init(0),
 // Connections no worker had room for
@@ -129,6 +132,15 @@ pub fn create(gpa: std.mem.Allocator, io: std.Io, config: Config, options: Optio
         // It only reaches the console, so only a console at trace wants it
         .trace = config.log_level == .trace,
     });
+    errdefer {
+        self.listener.?.destroy(gpa);
+        self.listener = null;
+    }
+    if (config.raknet_bind) |address| self.raknet = try RakNet.Listener.start(gpa, io, address, .{ .context = self, .accept = dispatch }, .{
+        .max_players = config.max_players,
+        .status = .{ .context = self, .get = raknetStatus },
+        .handshakes_per_second_per_ip = config.raknet_handshakes_per_second_per_ip,
+    });
     if (config.metrics_bind) |address| {
         self.metrics = address.listen(io, .{ .reuse_address = true }) catch |err| failed: {
             log.warn("Metrics disabled, can't serve on {f}: {t}", .{ address, err });
@@ -151,7 +163,10 @@ fn closeMetrics(self: *Workers) void {
 pub fn destroy(self: *Workers) void {
     self.closeMetrics();
     if (self.listener) |listener| listener.destroy(self.gpa);
+    // Links hold connections that point into the listener, so it goes last
+    if (self.raknet) |raknet| raknet.stop();
     for (self.proxies) |proxy| proxy.destroy();
+    if (self.raknet) |raknet| raknet.destroy();
     self.transport.deinit();
     self.admission.deinit();
     self.gpa.free(self.proxies);
@@ -163,14 +178,15 @@ pub fn localAddress(self: *const Workers) std.Io.net.IpAddress {
 }
 
 // The worker with the fewest players takes the next one; a full inbox passes them on
-fn dispatch(context: *anyopaque, connection: *NetherNet.Connection) void {
+fn dispatch(context: *anyopaque, arrival: Peer) void {
     const self: *Workers = @ptrCast(@alignCast(context));
     const first = lightest(self.proxies, self.next_proxy.fetchAdd(1, .monotonic));
     for (0..self.proxies.len) |offset| {
-        self.proxies[(first + offset) % self.proxies.len].adopt(connection) catch continue;
+        self.proxies[(first + offset) % self.proxies.len].adopt(arrival) catch continue;
         return;
     }
-    connection.destroy();
+    var peer = arrival;
+    peer.destroy();
     _ = self.dropped.fetchAdd(1, .monotonic);
 }
 
@@ -191,7 +207,15 @@ fn lightest(proxies: []const *Proxy, turn: usize) usize {
 
 // The server list asks for this on every refresh, from the HTTP tasks
 fn serverStatus(context: ?*anyopaque) anyerror!Listener.ServerStatus {
-    const self: *Workers = @ptrCast(@alignCast(context.?));
+    return status(@ptrCast(@alignCast(context.?)));
+}
+
+fn raknetStatus(context: *anyopaque) Listener.ServerStatus {
+    return status(@ptrCast(@alignCast(context)));
+}
+
+// Any thread, so only atomics and what create set
+fn status(self: *const Workers) Listener.ServerStatus {
     return .{
         .name = self.config.motd(),
         .protocol = protocol.protocol_version,
@@ -201,6 +225,10 @@ fn serverStatus(context: ?*anyopaque) anyerror!Listener.ServerStatus {
         .max_players = self.config.max_players,
         .game_type = 0,
     };
+}
+
+pub fn raknetAddress(self: *const Workers) ?std.Io.net.IpAddress {
+    return if (self.raknet) |raknet| raknet.localAddress() else null;
 }
 
 pub fn metricsAddress(self: *const Workers) ?std.Io.net.IpAddress {
@@ -265,7 +293,7 @@ pub fn writeMetrics(self: *const Workers, w: *std.Io.Writer) std.Io.Writer.Error
     try Metrics.value(w, "links_active", "gauge", "Player links the workers hold.", totals_now.links_active);
     try Metrics.value(w, "sessions_accepted_total", "counter", "Players accepted.", totals_now.sessions_accepted);
     try Metrics.value(w, "sessions_rejected_total", "counter", "Players turned away.", totals_now.sessions_rejected);
-    try Metrics.header(w, "messages_total", "counter", "NetherNet messages forwarded.");
+    try Metrics.header(w, "messages_total", "counter", "Messages forwarded.");
     try w.print("bifrost_messages_total{{direction=\"to_backend\"}} {d}\nbifrost_messages_total{{direction=\"to_player\"}} {d}\n", .{ totals_now.messages_to_backend, totals_now.messages_to_player });
     try Metrics.header(w, "bytes_total", "counter", "Bytes forwarded.");
     try w.print("bifrost_bytes_total{{direction=\"to_backend\"}} {d}\nbifrost_bytes_total{{direction=\"to_player\"}} {d}\n", .{ totals_now.bytes_to_backend, totals_now.bytes_to_player });
@@ -291,6 +319,16 @@ pub fn writeMetrics(self: *const Workers, w: *std.Io.Writer) std.Io.Writer.Error
     try w.print("bifrost_backend_redirects_total{{result=\"proxied\"}} {d}\nbifrost_backend_redirects_total{{result=\"blocked\"}} {d}\n", .{ totals_now.backend_redirects, totals_now.redirects_blocked });
     try Metrics.value(w, "backends_connected_total", "counter", "Backend connections made.", totals_now.backends_connected);
     try Metrics.value(w, "backend_failures_total", "counter", "Backend connections that failed.", totals_now.backend_failures);
+    if (self.raknet) |raknet| {
+        const stats = raknet.statistics();
+        try Metrics.value(w, "raknet_sessions", "gauge", "RakNet sessions open, handshakes included.", stats.active_sessions);
+        try Metrics.value(w, "raknet_memory_bytes", "gauge", "Memory the RakNet sessions hold.", stats.session_memory_bytes);
+        try Metrics.value(w, "raknet_handshakes_total", "counter", "RakNet connections made.", stats.handshakes_completed);
+        try Metrics.value(w, "raknet_handshakes_rejected_total", "counter", "RakNet connection attempts refused.", stats.handshakes_rejected);
+        try Metrics.value(w, "raknet_retransmitted_datagrams_total", "counter", "RakNet datagrams sent again.", stats.retransmitted_datagrams);
+        try Metrics.value(w, "raknet_malformed_datagrams_total", "counter", "RakNet datagrams that made no sense.", stats.malformed_datagrams);
+        try Metrics.value(w, "raknet_dropped_datagrams_total", "counter", "RakNet datagrams dropped by a limit.", stats.dropped_datagrams);
+    }
     try Metrics.header(w, "backend_up", "gauge", "1 if the last health check passed.");
     for (self.health.backends, 0..) |*backend, i| {
         try w.writeAll("bifrost_backend_up{backend=\"");

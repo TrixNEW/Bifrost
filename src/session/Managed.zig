@@ -51,6 +51,14 @@ pub const directions: bedwire.Directions = blk: {
 // NetherNet frames have no 0xfe header, and DTLS stands in for Minecraft's own encryption
 pub const session_policy: bedwire.SessionPolicy = .{ .encryption = .disabled, .batch_header = false, .directions = &directions };
 
+pub fn sessionPolicy(security: Peer.Security) bedwire.SessionPolicy {
+    return switch (security) {
+        .transport => session_policy,
+        .bedrock => .{ .encryption = .required, .batch_header = true, .directions = &directions },
+        .none => .{ .encryption = .disabled, .batch_header = true, .directions = &directions },
+    };
+}
+
 pub const limits: bedwire.Limits = .{
     .max_frame_bytes = 2 * 1024 * 1024,
     .max_batch_bytes = 4 * 1024 * 1024,
@@ -107,7 +115,7 @@ pub const Ends = struct {
     backend: ?*Peer,
 };
 
-pub const PlayerPhase = enum { settings, login, ready };
+pub const PlayerPhase = enum { settings, login, handshake, ready };
 
 gpa: std.mem.Allocator,
 shared: *Shared,
@@ -115,6 +123,8 @@ player: bedwire.Session,
 upstream: Upstream,
 player_phase: PlayerPhase = .settings,
 identity: ?bedwire.Identity = null,
+// A verified Login whose sender still has to show it holds the key, which over RakNet only the handshake does
+unproven: ?bedwire.Identity = null,
 admission_pending: bool = false,
 client_data: ?[]u8 = null,
 // Signed into backend Logins, since backends only see the proxy's address
@@ -163,10 +173,10 @@ fn addressText(self: *const Managed) AddressText {
     return .{ .address = self.player_address };
 }
 
-pub fn create(gpa: std.mem.Allocator, shared: *Shared, player_address: std.Io.net.IpAddress, early_packets: u32, early_bytes: u32) !*Managed {
+pub fn create(gpa: std.mem.Allocator, shared: *Shared, security: Peer.Security, player_address: std.Io.net.IpAddress, early_packets: u32, early_bytes: u32) !*Managed {
     const self = try gpa.create(Managed);
     errdefer gpa.destroy(self);
-    var player: bedwire.Session = try .init(.server, .{ .pool = &shared.pool, .policy = session_policy, .protocol_version = protocol.protocol_version });
+    var player: bedwire.Session = try .init(.server, .{ .pool = &shared.pool, .policy = sessionPolicy(security), .protocol_version = protocol.protocol_version });
     errdefer player.deinit();
     self.* = .{
         .gpa = gpa,
@@ -185,6 +195,7 @@ pub fn destroy(self: *Managed) void {
     self.player.deinit();
     self.upstream.deinit();
     if (self.identity) |*identity| identity.deinit();
+    if (self.unproven) |*identity| identity.deinit();
     if (self.client_data) |json| self.gpa.free(json);
     self.client_state.deinit(self.gpa);
     self.gameplay.deinit(self.gpa);
@@ -351,9 +362,11 @@ const Batch = struct {
 
     /// Ends a batch that came from one frame of `total` packets. If every one of them was queued as it
     /// arrived, the frame goes out as it came in, which skips encoding and compressing it again.
+    /// Not from an encrypted leg: reading the packets decrypted the frame, and its cipher only runs forwards.
     fn finish(self: *Batch, frame: []const u8, total: usize, intact: bool) !void {
         const managed = self.managed;
-        if (intact and total != 0 and self.added == total and self.count == total) {
+        const encrypted = if (self.to_player) managed.upstream.session.encrypted() else managed.player.encrypted();
+        if (intact and !encrypted and total != 0 and self.added == total and self.count == total) {
             const stats = self.ends.stats;
             const reused = if (self.to_player)
                 managed.upstream.session.canRelayTo(&managed.player) and try relay(&managed.upstream.session, &managed.player, self.ends.player, stats, .bytes_to_player, frame)
@@ -595,12 +608,39 @@ pub fn fromPlayer(self: *Managed, ends: Ends, payload: []const u8) !void {
         .settings => try self.answerSettings(ends, packet),
         .login => {
             try self.authenticate(ends, packet);
-            try self.player.advance(.resource_packs);
-            self.player_phase = .ready;
-            if (!self.admission_pending and self.upstream.phase == .waiting_for_login) try self.loginUpstream(&self.upstream, self.upstreamContext(ends, ends.backend orelse return error.BackendClosed));
+            if (ends.player.security() == .bedrock) return self.startEncryption(ends);
+            try self.verified(ends);
+        },
+        .handshake => {
+            // Only the holder of the Login's key could have encrypted this
+            if (packet.kind != .client_to_server_handshake) return error.UnexpectedPacket;
+            try self.verified(ends);
         },
         .ready => unreachable,
     }
+}
+
+fn startEncryption(self: *Managed, ends: Ends) !void {
+    var salt: [16]u8 = undefined;
+    ends.io.random(&salt);
+    const token = try bedwire.auth.login.serverHandshake(self.gpa, self.shared.key, salt, limits);
+    defer self.gpa.free(token);
+    const buffer = try self.gpa.alloc(u8, token.len + 16);
+    defer self.gpa.free(buffer);
+    try self.sendToPlayer(ends, &.{try encodeTyped(buffer, .{ .server_to_client_handshake = .{ .handshake_web_token = token } })});
+    try self.player.installServerCrypto(self.shared.key.secret_key, salt);
+    self.player_phase = .handshake;
+}
+
+fn verified(self: *Managed, ends: Ends) !void {
+    try self.player.advance(.resource_packs);
+    const identity = self.unproven.?;
+    self.unproven = null;
+    self.identity = identity;
+    self.player_phase = .ready;
+    ends.stats.bump(.logins_verified, 1);
+    log.debug("Verified {s}", .{identity.display_name});
+    if (!self.admission_pending and self.upstream.phase == .waiting_for_login) try self.loginUpstream(&self.upstream, self.upstreamContext(ends, ends.backend orelse return error.BackendClosed));
 }
 
 fn charge(self: *Managed, ends: Ends, bytes: usize) !void {
@@ -629,12 +669,13 @@ pub fn fromBackend(self: *Managed, ends: Ends, payload: []const u8) !void {
 
     const packet = packets.next() orelse return error.MalformedBatch;
     const ctx = self.upstreamContext(ends, ends.backend orelse return error.BackendClosed);
-    const progress = self.upstream.receive(packet) catch |err| {
+    const progress = self.upstream.receive(ctx, packet) catch |err| {
         if (err == error.BackendRefused and self.player_phase == .ready) self.sendToPlayer(ends, &.{packet.bytes}) catch {};
         return err;
     };
     switch (progress) {
         .wants_login => if (!self.admission_pending and self.player_phase == .ready) try self.loginUpstream(&self.upstream, ctx),
+        .encrypted => {},
         .logged_in => {
             defer self.early.clear(self.gpa);
             var batch = self.newBatch(ends, false);
@@ -693,16 +734,16 @@ fn authenticate(self: *Managed, ends: Ends, packet: bedwire.Packet) !void {
     const client_data = try clientData(self.gpa, try typed(try decode(packet.bytes), .login));
     errdefer self.gpa.free(client_data);
     // Without Minecraft encryption a captured Login could be replayed, unless it has to match the key the connection proved
-    const proven = ends.player.identityKey() orelse return error.Unauthenticated;
-    if (!std.mem.eql(u8, &proven.toUncompressedSec1(), &identity.public_key.toUncompressedSec1())) {
-        ends.stats.bump(.logins_rejected, 1);
-        log.info("Rejected {s} from {f}: their login is signed with a key the connection never proved, likely a replay", .{ identity.display_name, self.addressText() });
-        return error.Unauthenticated;
+    if (ends.player.security() != .bedrock) {
+        const proven = ends.player.identityKey() orelse return error.Unauthenticated;
+        if (!std.mem.eql(u8, &proven.toUncompressedSec1(), &identity.public_key.toUncompressedSec1())) {
+            ends.stats.bump(.logins_rejected, 1);
+            log.info("Rejected {s} from {f}: their login is signed with a key the connection never proved, likely a replay", .{ identity.display_name, self.addressText() });
+            return error.Unauthenticated;
+        }
     }
 
-    ends.stats.bump(.logins_verified, 1);
-    log.debug("Verified {s}", .{identity.display_name});
-    self.identity = identity;
+    self.unproven = identity;
     self.client_data = client_data;
 }
 

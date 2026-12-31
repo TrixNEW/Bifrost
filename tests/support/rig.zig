@@ -2,6 +2,7 @@ const std = @import("std");
 const bifrost = @import("bifrost");
 const fixtures = @import("fixtures.zig");
 const managed = @import("managed.zig");
+const net = @import("net.zig");
 const sample = @import("sample.zig");
 
 const Running = fixtures.Running;
@@ -21,8 +22,12 @@ pub const Rig = struct {
     const Options = struct {
         b: managed.Backend.Mode = .normal,
         a: managed.Backend.Mode = .normal,
+        player_over: net.Transport = .nethernet,
+        a_over: managed.Backend.Over = .nethernet,
+        b_over: managed.Backend.Over = .nethernet,
         a_content: sample.Content = .{},
         b_content: sample.Content = .{},
+        deflate: bool = false,
         content_policy: @FieldType(bifrost.Config, "content_policy") = .initial,
         target: ?IpAddress = null,
         target_address: ?bifrost.Backend.Address = null,
@@ -44,10 +49,12 @@ pub const Rig = struct {
         const proxy_key = try managed.proxyKey(1);
         self.keys = try managed.keySet();
         errdefer self.keys.deinit();
-        try self.a.startAs(io, proxy_key.public_key, options.a, options.a_content);
+        try self.a.startOver(options.a_over, io, proxy_key.public_key, options.a, options.a_content);
         errdefer self.a.deinit();
-        try self.b.startAs(io, proxy_key.public_key, options.b, options.b_content);
+        try self.b.startOver(options.b_over, io, proxy_key.public_key, options.b, options.b_content);
         errdefer self.b.deinit();
+        self.a.deflate = options.deflate;
+        self.b.deflate = options.deflate;
         var proxy_config = try managed.config(&.{ self.a.address(), options.target orelse self.b.address() });
         proxy_config.connect_timeout_ms = options.connect_timeout_ms;
         proxy_config.transfer_phase_timeout_ms = options.phase_timeout_ms;
@@ -60,6 +67,12 @@ pub const Rig = struct {
             const address = options.target_address orelse proxy_config.backend_storage[1].address;
             proxy_config.backend_storage[1] = try .initAddress(options.b_name, address);
         }
+        for (proxy_config.backend_storage[0..2], [_]managed.Backend.Over{ options.a_over, options.b_over }) |*backend, over| {
+            if (over == .nethernet) continue;
+            backend.transport = .raknet;
+            backend.encryption = over == .raknet;
+        }
+        if (options.player_over == .raknet) proxy_config.raknet_bind = net.loopback;
         self.config = proxy_config;
         self.health = .init(self.config.backends(), 60_000, 100);
         try self.running.startWith(options.proxy_io, options.allocator, proxy_config, .{
@@ -69,7 +82,10 @@ pub const Rig = struct {
             .health = if (options.health) &self.health else null,
         });
         errdefer self.running.deinit();
-        self.player = try Player.connect(io, self.running.address(), 2);
+        self.player = switch (options.player_over) {
+            .nethernet => try Player.connect(io, self.running.address(), 2),
+            .raknet => try Player.connectOver(.raknet, io, self.running.raknetAddress(), 2, managed.limits),
+        };
         errdefer self.player.destroy();
         try self.player.login("Steve", "2535400000000001");
         if (options.cache) |supported| {

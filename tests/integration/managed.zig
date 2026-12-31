@@ -393,8 +393,8 @@ test "session modes allocate only their own protocol state and clean up failures
             defer proxy.destroy();
             try std.testing.expectEqual(use_managed, proxy.observer_pool == null);
             try std.testing.expectEqual(use_managed, proxy.env.observer_pool == null);
-            const connection: *bifrost.NetherNet.Connection = undefined;
-            const link = try bifrost.Proxy.Link.create(&proxy.env, connection, fixtures.loopback);
+            const peer: bifrost.Peer = .{ .connection = .{ .nethernet = undefined } };
+            const link = try bifrost.Proxy.Link.create(&proxy.env, peer, fixtures.loopback);
             defer link.release();
             try std.testing.expectEqual(use_managed, link.observer == null);
             try std.testing.expectEqual(use_managed, link.managed != null);

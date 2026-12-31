@@ -1,6 +1,7 @@
 const std = @import("std");
 const NetherNet = @import("../net/NetherNet.zig");
 const Iris = @import("../net/Iris.zig");
+const RakNet = @import("../net/RakNet.zig");
 const Peer = @import("../net/Peer.zig");
 const clock = @import("../clock.zig");
 const Notify = @import("../net/Notify.zig");
@@ -26,17 +27,20 @@ const State = enum(u8) { running, done, abandoned };
 
 const Work = struct {
     state: std.atomic.Value(State) = .init(.running),
-    result: anyerror!*NetherNet.Connection = error.Canceled,
+    result: Result = error.Canceled,
     task: std.Io.Future(void) = undefined,
 
     fn run(self: *Work, transport: *const NetherNet, backend: *const Backend, notify: Notify) void {
-        self.result = transport.dial(backend);
+        self.result = switch (backend.transport) {
+            .raknet => if (RakNet.dial(transport.gpa, transport.io, backend, transport.connect_timeout_ms)) |connection| .{ .connection = .{ .raknet = connection } } else |err| err,
+            else => if (transport.dial(backend)) |connection| .init(connection) else |err| err,
+        };
         if (self.state.cmpxchgStrong(.running, .done, .release, .monotonic) == null) notify.send();
     }
 
     fn discard(self: *Work, io: std.Io) void {
         self.task.cancel(io);
-        if (self.result) |connection| connection.destroy() else |_| {}
+        if (self.result) |*peer| peer.destroy() else |_| {}
     }
 };
 
@@ -63,7 +67,7 @@ iris: ?*Iris.Channel = null,
 
 pub fn start(self: *Dial, io: std.Io, group: *Group, transport: *const NetherNet, id: Backend.Id, backend: *const Backend, notify: Notify) !void {
     std.debug.assert(!self.pending);
-    if (backend.transport != .nethernet) {
+    if (backend.transport.isIris()) {
         self.iris = try (group.iris orelse return error.IrisUnavailable).connect(id, notify);
         self.pending = true;
         return;
@@ -107,7 +111,7 @@ pub fn take(self: *Dial, io: std.Io) ?Result {
     if (self.hostname) |hostname| hostname.destroy();
     self.hostname = null;
     self.pending = false;
-    return if (result) |conn| Peer.init(conn) else |err| err;
+    return result;
 }
 
 pub fn cancel(self: *Dial, io: std.Io) void {

@@ -102,6 +102,21 @@ does not measure sustained capacity, determine whether a hit should count, or ex
 Run the [raw transport benchmark](../tests/bench/raw.md) for a tick-independent comparison.
 The [measured results](results/iris.md) include failed runs and measurement limits.
 
+### Optional combat timings
+
+Set `BIFROST_COMBAT_TRACE=1` on the managed proxy or the Quark benchmark to print a summary
+per worker at teardown. Each worker keeps the latest 4096 attack and feedback samples. Tracing
+decodes otherwise opaque batches, so leave it off for baseline comparisons.
+
+Ingress starts when the worker begins processing a frame. Attack timings cover the plugin chain,
+ingress to backend enqueue, and enqueue to the first nonblocking Iris flush attempt. A flush
+doesn't confirm delivery. Frames still in the fallback queue have no flush sample. Feedback
+timings run from backend ingress to client enqueue for SetActorMotion, ActorEvent and UpdateAttributes.
+Verdict counts include both directions. Cancelled packets have no send time. Samples carry
+no identities or packet contents and don't establish which attack caused a response.
+
+### Passthrough
+
 For passthrough, start a third instance with `proxy-only` and `xbox-auth` off and the same plugin. The test logs in
 with a self-signed token, as an offline client does, then checks the same container and stack request and a
 reconnect:

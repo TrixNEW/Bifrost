@@ -39,7 +39,9 @@ are separate tasks that only post back through the three paths above.
 ## A packet's path
 
 1. A native thread queues the message and notifies; the link goes on its worker's ready stack.
-2. The worker's turn runs `Link.service`, which reads at most 64 messages from each side.
+2. The worker's turn runs `Link.service`, which reads at most 64 messages from each side. It flushes dirty Iris
+   writes before processing backend frames, every eight links and at the end of the ready snapshot.
+   Each pump yields after the frame that reaches its [byte limit](limits.md).
 3. Passthrough hands the message straight to the other `Peer`. Until the Login is through, `Observer` reads the
    reliable channel to verify it.
 4. Managed mode goes through `Managed.fromPlayer` or `fromBackend`. A batch nothing needs to read is relayed as

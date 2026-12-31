@@ -113,6 +113,8 @@ pub fn create(gpa: std.mem.Allocator, io: std.Io, config: Config, options: Optio
     };
     errdefer if (managed) |*shared| shared.deinit(gpa);
     if (managed) |*shared| {
+        const enabled = if (std.c.getenv("BIFROST_COMBAT_TRACE")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
+        shared.combat = try @import("CombatTrace.zig").create(gpa, enabled);
         shared.transfers = config.backend_count > 1;
         shared.external_transfers = config.external_transfers;
         shared.sctp_recovery_profile = config.sctp_recovery_profile;
@@ -141,6 +143,7 @@ pub fn create(gpa: std.mem.Allocator, io: std.Io, config: Config, options: Optio
     self.scheduler.iris = try @import("../net/Iris.zig").create(gpa, io, &self.config, self.budget, if (self.managed) |*shared| &shared.key else null);
     self.hostname_dials.iris = self.scheduler.iris;
     if (self.managed) |*shared| {
+        if (self.scheduler.iris) |iris| iris.combat = shared.combat;
         shared.budget = self.budget;
         shared.logins = &self.logins;
         shared.player_bytes_per_second = config.player_bytes_per_second;
@@ -214,6 +217,7 @@ pub fn admissionOptions(config: Config) Admission.Options {
 
 pub fn destroy(self: *Proxy) void {
     self.closeAll();
+    if (self.managed) |*shared| if (shared.combat) |combat| combat.dump(self.env.worker);
     if (self.scheduler.iris) |iris| iris.destroy();
     self.links.deinit(self.gpa);
     if (self.managed) |*shared| shared.deinit(self.gpa);
@@ -499,7 +503,10 @@ fn turn(self: *Proxy) void {
 }
 
 fn serviceReady(self: *Proxy) error{Canceled}!void {
+    // Include replies queued by the last backend pump and handshake writes.
+    defer if (self.scheduler.iris) |iris| iris.flush();
     var next = self.scheduler.takeReady();
+    var serviced: usize = 0;
     while (next) |link| {
         // Grab next first, another task can push this link again once queued is cleared
         next = link.next_ready;
@@ -515,6 +522,9 @@ fn serviceReady(self: *Proxy) error{Canceled}!void {
             }
             return err;
         };
+        // Player-only bursts can batch several links without waiting for the whole snapshot.
+        serviced += 1;
+        if (serviced % 8 == 0 and next != null) if (self.scheduler.iris) |iris| iris.flush();
         if (link.isFinished() and !link.queued.load(.acquire)) {
             const removed = self.links.swapRemove(link.id);
             std.debug.assert(removed);

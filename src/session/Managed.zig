@@ -22,7 +22,6 @@ const Packets = Plugins.Packets;
 const abi = @import("../plugin/abi.zig");
 const trace = @import("../trace.zig");
 const clock = @import("../clock.zig");
-const CombatTrace = @import("../proxy/CombatTrace.zig");
 
 const protocol = @import("bedrock_protocol");
 const Current = protocol.Current;
@@ -72,7 +71,6 @@ pub const Shared = struct {
     scratch: []u8 = &.{},
     translated: std.heap.ArenaAllocator,
     hooks: ?Hooks = null,
-    combat: ?*CombatTrace = null,
     transfers: bool = true,
     budget: ?*Budget = null,
     logins: ?*Rate = null,
@@ -90,7 +88,6 @@ pub const Shared = struct {
     }
 
     pub fn deinit(self: *Shared, gpa: std.mem.Allocator) void {
-        if (self.combat) |combat| gpa.destroy(combat);
         self.translated.deinit();
         gpa.free(self.scratch);
         gpa.free(self.batch);
@@ -293,27 +290,6 @@ const Batch = struct {
     table: ?*const Packets.Table = null,
     count: usize = 0,
     added: usize = 0,
-    combat: ?*CombatTrace = null,
-
-    fn sample(self: *Batch, combat: *CombatTrace, kind: ?protocol.PacketKind, bytes: []const u8) ?*CombatTrace.Entry {
-        if (self.to_player) return switch (kind orelse return null) {
-            .set_actor_motion => combat.record(.set_actor_motion, self.added),
-            .actor_event => combat.record(.actor_event, self.added),
-            .update_attributes => combat.record(.update_attributes, self.added),
-            else => null,
-        };
-        if (kind != .inventory_transaction) return null;
-        const tx = (typed(decode(bytes) catch return null, .inventory_transaction) catch return null).transaction;
-        if (tx != .item_use_on_actor_inventory_transaction or tx.item_use_on_actor_inventory_transaction.action_type != .attack) return null;
-        return combat.record(.attack, self.added);
-    }
-
-    fn sent(self: *Batch, count: usize) void {
-        const combat = self.combat orelse return;
-        // Under backpressure the channel can still be holding the frame outside Iris.
-        const iris = !self.to_player and self.ends.backend.?.connection == .iris and self.ends.backend.?.connection.iris.tx.items().len == 0;
-        combat.sent(count, clock.ns(self.ends.io), iris);
-    }
 
     // Returns what was queued, or null if a plugin cancelled the packet
     fn add(self: *Batch, id: u10, bytes: []const u8) !?[]const u8 {
@@ -321,7 +297,6 @@ const Batch = struct {
         const kind = Current.packetKind(id);
         var packet = bytes;
         if (self.count == shared.batch.len) try self.flush();
-        const entry = if (self.combat) |combat| self.sample(combat, kind, bytes) else null;
         // Plugins and ClientState see the client's ids in both directions
         const ids = self.managed.idSwap();
         if (self.to_player) if (ids) |swap| {
@@ -342,17 +317,7 @@ const Batch = struct {
                     .in_game = in_game,
                     .slow_ns = hooks.plugins.options.slow_callback_ns,
                 };
-                const start = if (entry != null) clock.ns(self.ends.io) else 0;
-                const result = Packets.run(table, call, id, packet, shared.scratch, Checker{ .managed = self.managed, .to_player = self.to_player });
-                if (entry) |e| {
-                    e.hook_ns = clock.ns(self.ends.io) - start;
-                    e.verdict = switch (result) {
-                        .pass => .pass,
-                        .cancel => .cancel,
-                        .replace => .replace,
-                    };
-                }
-                switch (result) {
+                switch (Packets.run(table, call, id, packet, shared.scratch, Checker{ .managed = self.managed, .to_player = self.to_player })) {
                     .pass => {},
                     .cancel => return null,
                     .replace => |replacement| packet = try shared.translated.allocator().dupe(u8, replacement),
@@ -397,7 +362,6 @@ const Batch = struct {
             else
                 false;
             if (reused) {
-                self.sent(self.count);
                 stats.bump(.managed_reused_batches, 1);
                 self.count = 0;
             }
@@ -410,11 +374,11 @@ const Batch = struct {
         if (self.count == 0) return;
         const packets = self.managed.shared.batch[0..self.count];
         self.count = 0;
-        if (self.to_player) return sendBatch(&self.managed.player, self.ends.player, self.ends.stats, .bytes_to_player, packets, self);
+        if (self.to_player) return self.managed.sendToPlayer(self.ends, packets);
         // A backend that kicked the player takes nothing more, and until the move commits there's nowhere else to send it
         if (self.managed.held_kick != null) return;
         const backend = self.ends.backend orelse return if (self.managed.moving) {} else error.BackendClosed;
-        try sendBatch(&self.managed.upstream.session, backend, self.ends.stats, .bytes_to_backend, packets, self);
+        try self.managed.upstream.send(self.managed.upstreamContext(self.ends, backend), packets);
     }
 
     fn discard(self: *Batch) void {
@@ -609,9 +573,7 @@ fn relayed(stats: *Stats, payload: []const u8) void {
 }
 
 pub fn fromPlayer(self: *Managed, ends: Ends, payload: []const u8) !void {
-    if (self.shared.combat) |combat| {
-        combat.begin(clock.ns(ends.io));
-    } else if (self.relayable(.from_player)) if (ends.backend) |client| {
+    if (self.relayable(.from_player)) if (ends.backend) |client| {
         if (self.player.canRelayTo(&self.upstream.session)) {
             // Nothing was inflated here, so the limit counts what came off the wire
             try self.charge(ends, payload.len);
@@ -650,9 +612,7 @@ fn charge(self: *Managed, ends: Ends, bytes: usize) !void {
 pub fn fromBackend(self: *Managed, ends: Ends, payload: []const u8) !void {
     // Bedwire refuses anything after a Disconnect, and the backend that sent it is on its way out
     if (self.held_kick != null) return;
-    if (self.shared.combat) |combat| {
-        combat.begin(clock.ns(ends.io));
-    } else if (self.relayable(.from_backend)) {
+    if (self.relayable(.from_backend)) {
         if (try relay(&self.upstream.session, &self.player, ends.player, ends.stats, .bytes_to_player, payload)) {
             // A virtual screen may have opened without ClientState seeing it.
             self.client_state.untracked = true;
@@ -749,7 +709,6 @@ fn authenticate(self: *Managed, ends: Ends, packet: bedwire.Packet) !void {
 fn relayFromPlayer(self: *Managed, ends: Ends, packets: *bedwire.Packets, frame: []const u8) !void {
     var next_state: ?bedwire.State = null;
     var batch = self.newBatch(ends, false);
-    batch.combat = self.shared.combat;
     errdefer batch.discard();
     const now = clock.ms(ends.io);
     var total: usize = 0;
@@ -843,7 +802,6 @@ fn relayFromBackend(self: *Managed, ends: Ends, packets: *bedwire.Packets, frame
     var start_game = false;
     var kicked = false;
     var batch = self.newBatch(ends, true);
-    batch.combat = self.shared.combat;
     errdefer batch.discard();
     var arena: std.heap.ArenaAllocator = .init(self.gpa);
     defer arena.deinit();
@@ -996,10 +954,6 @@ fn sendToPlayer(self: *Managed, ends: Ends, packets: []const []const u8) !void {
 }
 
 pub fn send(session: anytype, sink: anytype, stats: *Stats, comptime counter: std.meta.FieldEnum(Stats), packets: []const []const u8) !void {
-    return sendBatch(session, sink, stats, counter, packets, null);
-}
-
-fn sendBatch(session: anytype, sink: anytype, stats: *Stats, comptime counter: std.meta.FieldEnum(Stats), packets: []const []const u8, batch: ?*Batch) !void {
     var rest = packets;
     var chunk = packets.len;
     while (rest.len != 0) {
@@ -1018,7 +972,6 @@ fn sendBatch(session: anytype, sink: anytype, stats: *Stats, comptime counter: s
             session.close();
             return err;
         };
-        if (batch) |b| b.sent(count);
         stats.bump(counter, frame.bytes.len);
         stats.bump(messages(counter), 1);
         rest = rest[count..];
@@ -1073,74 +1026,6 @@ test "client data that could pass for another signed claim is refused" {
     try std.testing.expectError(error.InvalidClaims, checkClientData(gpa, "{\"DeviceId\":\"x\",\"extraData\":{}}"));
     try std.testing.expectError(error.InvalidJson, checkClientData(gpa, "[1]"));
     try std.testing.expectError(error.InvalidJson, checkClientData(gpa, "\"text\""));
-}
-
-test "combat trace attributes attack verdicts to the plugin and skips cancelled sends" {
-    const Hook = struct {
-        var action: abi.PacketAction = .pass;
-
-        fn init(host: *const abi.Host, plugin: *abi.Plugin) callconv(.c) abi.Status {
-            plugin.name = .of("combat-test");
-            plugin.plugin_version = .of("1");
-            plugin.capabilities.packets = true;
-            return host.subscribe_packet(host.context, .from_player, Current.packetId(.inventory_transaction).?, .in_game, .{}, run, null);
-        }
-
-        fn run(_: ?*anyopaque, packet: *abi.Packet) callconv(.c) abi.PacketAction {
-            if (action == .replace) {
-                const bytes = packet.bytes.slice();
-                @memcpy(packet.replacement.?[0..bytes.len], bytes);
-                packet.replacement_len = bytes.len;
-            }
-            return action;
-        }
-    };
-    const t = std.testing;
-    const combat = (try CombatTrace.create(t.allocator, true)).?;
-    defer t.allocator.destroy(combat);
-    var plugins: Plugins = try .init(t.allocator, &.{}, .{});
-    defer plugins.deinit();
-    try plugins.add(Hook.init, null);
-    var storage: [2][]const u8 = undefined;
-    var shared: Shared = .{ .pool = undefined, .key = undefined, .keys = undefined, .batch = &storage, .translated = .init(t.allocator), .hooks = .{ .plugins = &plugins, .worker = 0 } };
-    defer shared.translated.deinit();
-    defer t.allocator.free(shared.scratch);
-    var managed: Managed = .{ .gpa = t.allocator, .shared = &shared, .player = undefined, .upstream = undefined, .early = .init(0, 0, null) };
-    managed.player.state = .in_game;
-    var buf: [256]u8 = undefined;
-    const bytes = try encodeTyped(&buf, .{ .inventory_transaction = .{
-        .legacy_request_id = 0,
-        .legacy_set_item_slots = null,
-        .transaction = .{ .item_use_on_actor_inventory_transaction = .{
-            .actions = .empty,
-            .runtime_id = 9,
-            .action_type = .attack,
-            .slot = 0,
-            .hand = .mainhand,
-            .item = .{ .id = 0, .stack_size = 0, .aux_value = 0, .net_id_variant = null, .block_runtime_id = 0, .user_data_buffer = "" },
-            .from_position = .{ .x = 0, .y = 0, .z = 0 },
-            .hit_position = .{ .x = 0, .y = 1, .z = 0 },
-        } },
-    } });
-    var batch = managed.newBatch(.{ .io = t.io, .stats = undefined, .player = undefined, .backend = null }, false);
-    batch.combat = combat;
-    const start = clock.ns(t.io);
-    combat.begin(start);
-    for ([_]abi.PacketAction{ .cancel, .replace, .pass }) |action| {
-        Hook.action = action;
-        const queued = try batch.add(Current.packetId(.inventory_transaction).?, bytes);
-        try t.expectEqual(action != .cancel, queued != null);
-    }
-    const end = clock.ns(t.io);
-    combat.sent(batch.count, end, true);
-    try t.expectEqual(3, combat.total);
-    for (combat.entries[0..3], [_]CombatTrace.Verdict{ .cancel, .replace, .pass }) |entry, verdict| {
-        try t.expectEqual(.attack, entry.kind);
-        try t.expectEqual(verdict, entry.verdict);
-        try t.expectEqual(start, entry.ingress_ns);
-        try t.expect(entry.hook_ns <= end - start);
-        try t.expectEqual(@as(?u64, if (verdict == .cancel) null else end), entry.sent_ns);
-    }
 }
 
 test "failed managed batches release replacement storage before the next player" {

@@ -51,7 +51,6 @@ test {
     _ = log;
     _ = Proxy;
     _ = Proxy.Link;
-    _ = @import("proxy/CombatTrace.zig");
     _ = Workers;
     _ = Config;
     _ = loader;

@@ -33,8 +33,6 @@ const transfer_log = Log.scoped(.transfer);
 const max_messages_per_turn = 64;
 // And bytes from the player, so a few large frames can't hold the worker either
 const max_player_bytes_per_turn = 1024 * 1024;
-// Backend frames may need hooks and recompression before reaching the player.
-const max_backend_bytes_per_turn = 256 * 1024;
 // Each dial can take a full connect timeout; past this only health-checked backends are tried
 const max_dial_attempts = 3;
 pub const backlog_bytes = NetherNet.backlog_bytes;
@@ -589,10 +587,7 @@ fn pumpBackend(self: *Link) void {
     if (self.backlogged_since_ms != null and !self.playerBacklogged()) self.backlogged_since_ms = null;
     var drained = false;
     var paused = false;
-    var taken: usize = 0;
-    for (0..max_messages_per_turn) |_| {
-        // Finish the crossing frame, even if it alone exceeds the budget.
-        if (taken >= max_backend_bytes_per_turn) break;
+    for (0..max_messages_per_turn) |i| {
         if (self.stalled()) {
             paused = true;
             break;
@@ -608,8 +603,7 @@ fn pumpBackend(self: *Link) void {
             break;
         };
         // Flush input before the first backend frame can start expensive encoding.
-        if (taken == 0) if (self.env.scheduler.iris) |iris| iris.flush();
-        taken += message.data.len;
+        if (i == 0) if (self.env.scheduler.iris) |iris| iris.flush();
         self.onBackendMessage(message);
         if (self.backend_error != null) break;
     }
@@ -628,7 +622,7 @@ fn pumpBackend(self: *Link) void {
     if (!drained) self.env.scheduler.schedule(self);
 }
 
-test "Iris flushes player input before polling and yields between backend bursts in FIFO order" {
+test "Iris flushes player input before processing the first backend frame" {
     const Iris = @import("../net/Iris.zig");
     if (!Iris.supported) return error.SkipZigTest;
     const t = std.testing;
@@ -669,14 +663,7 @@ test "Iris flushes player input before polling and yields between backend bursts
     defer backend.tx.deinit(t.allocator);
     defer player.tx.deinit(t.allocator);
     try player.rx.push(player.storage.allocator(), "move");
-    try player.rx.push(player.storage.allocator(), "attack");
-    const chunk = try t.allocator.alloc(u8, max_backend_bytes_per_turn + 1);
-    defer t.allocator.free(chunk);
-    @memset(chunk, 1);
-    try backend.rx.push(backend.storage.allocator(), chunk[0 .. max_backend_bytes_per_turn / 2]);
-    try backend.rx.push(backend.storage.allocator(), chunk[0 .. max_backend_bytes_per_turn / 2]);
-    try backend.rx.push(backend.storage.allocator(), chunk);
-    try backend.rx.push(backend.storage.allocator(), "last");
+    try backend.rx.push(backend.storage.allocator(), "reply");
     var scheduler: Scheduler = .{ .io = t.io, .iris = &iris };
     var stats: Stats = .{};
     var env: Env = undefined;
@@ -695,34 +682,14 @@ test "Iris flushes player input before polling and yields between backend bursts
         .stage_since_ms = 0,
         .pending_login = false,
     };
-    const half = chunk[0 .. max_backend_bytes_per_turn / 2];
-    const expected = [_][]const u8{ half, half, chunk, "last" };
-    var received: usize = 0;
-    var inputs: usize = 0;
-    for ([_]usize{ 2, 3, 4 }) |count| {
-        if (received != 0) try t.expect(scheduler.takeReady() == &link);
-        link.queued.store(false, .seq_cst);
-        try link.service();
-        try t.expectEqual(0, loop.queued(conn).?);
-        try t.expectEqual(count, stats.messages_to_player);
-        for (0..100) |_| {
-            loop.poll(10);
-            while (loop.next()) |event| switch (event) {
-                .message => |m| if (m.conn == client) {
-                    try t.expectEqualStrings(if (inputs == 0) "move" else "attack", m.data);
-                    inputs += 1;
-                } else {
-                    try t.expectEqualSlices(u8, expected[received], m.data);
-                    received += 1;
-                },
-                .closed => return error.ConnectionClosed,
-                else => {},
-            };
-            if (received == count and inputs == 2) break;
-        }
-        try t.expectEqual(count, received);
-        try t.expectEqual(2, inputs);
-    }
+    try link.service();
+    try t.expectEqual(1, stats.messages_to_player);
+    try t.expectEqual(0, loop.queued(conn).?);
+    try t.expect(iris.dirty);
+    try t.expect(loop.queued(client).? > 0);
+    iris.flush();
+    try t.expect(!iris.dirty);
+    try t.expectEqual(0, loop.queued(client).?);
     try t.expect(!scheduler.hasReady());
 }
 

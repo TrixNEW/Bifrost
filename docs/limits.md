@@ -125,7 +125,6 @@ limits above.
 | decompressed bytes from a player | per player | `player_bytes_per_second`, burst 4x or at least 4 MiB | 8 MiB/s |
 | packets from a managed player | per player | `player_packets_per_second`, burst 4x | 4096/s |
 | bytes read from one player per turn | per worker | fixed, then the link waits for the next turn | 1 MiB |
-| bytes read from one backend per link per turn | per worker | finish the current frame, then yield | 256 KiB |
 | concurrent transfers | per worker | `[transfer] max_concurrent` | 64 |
 | messages handled per link per turn | per worker | fixed | 64 each way |
 | ICE, DTLS and SCTP | whole proxy | `[nethernet] threads` | one per core, up to 4 |

@@ -27,7 +27,6 @@ tls: [Config.max_backends]?*Tls = @splat(null),
 timeout: u32,
 channels: std.AutoHashMapUnmanaged(Conn, *Channel) = .empty,
 dirty: bool = false,
-combat: ?*@import("../proxy/CombatTrace.zig") = null,
 
 pub fn create(gpa: std.mem.Allocator, io: std.Io, config: *const Config, budget: *Budget, key: ?*const Ecdsa.KeyPair) !?*Iris {
     if (!config.usesIris()) return null;
@@ -97,7 +96,6 @@ pub fn flush(self: *Iris) void {
     if (!supported or !self.dirty) return;
     self.loop.flush();
     self.dirty = false;
-    if (self.combat) |combat| combat.flushed(clock.ns(self.io));
 }
 
 fn pollLoop(loop: *Loop, timeout: i32) error{Canceled}!void {

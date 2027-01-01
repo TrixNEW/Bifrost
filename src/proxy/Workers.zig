@@ -136,8 +136,11 @@ pub fn create(gpa: std.mem.Allocator, io: std.Io, config: Config, options: Optio
         self.listener.?.destroy(gpa);
         self.listener = null;
     }
+    var raknet_versions: [7]u8 = undefined;
+    const adapted_versions = if (options.plugins) |plugins| plugins.raknetVersions(&raknet_versions) else raknet_versions[0..0];
     if (config.raknet_bind) |address| self.raknet = try RakNet.Listener.start(gpa, io, address, .{ .context = self, .accept = dispatch }, .{
         .max_players = config.max_players,
+        .additional_versions = adapted_versions,
         .status = .{ .context = self, .get = raknetStatus },
         .handshakes_per_second_per_ip = config.raknet_handshakes_per_second_per_ip,
     });
@@ -309,6 +312,8 @@ pub fn writeMetrics(self: *const Workers, w: *std.Io.Writer) std.Io.Writer.Error
     try Metrics.value(w, "slow_players_total", "counter", "Players closed for not keeping up.", totals_now.slow_players);
     try Metrics.value(w, "player_floods_total", "counter", "Players closed for sending too much.", totals_now.player_floods);
     try Metrics.value(w, "packet_floods_total", "counter", "Players closed for sending too many packets.", totals_now.packet_floods);
+    try Metrics.value(w, "adapted_sessions_total", "counter", "Sessions of another protocol that a plugin adapts.", totals_now.adapted_sessions);
+    try Metrics.value(w, "adapter_failures_total", "counter", "Sessions closed because an adapter could not translate a packet.", totals_now.adapter_failures);
     try self.writeProtection(w);
     try Metrics.header(w, "login_failures_total", "counter", "Players who didn't get through login, by cause.");
     inline for (.{ "rejected", "unverifiable", "throttled", "login_timeout", "pack_timeout", "join_timeout" }, .{

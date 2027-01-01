@@ -6,6 +6,7 @@ const Packets = @import("Packets.zig");
 const Work = @import("Work.zig");
 const injection = @import("injection.zig");
 const clock = @import("../clock.zig");
+const native_protocol = @import("bedrock_protocol").protocol_version;
 
 const Log = @import("../log.zig");
 const Loaded = Plugins.Loaded;
@@ -51,6 +52,8 @@ pub fn table(loaded: *Loaded) abi.Host {
         .list_players = hostListPlayers,
         .player_account = hostPlayerAccount,
         .security_stats = hostSecurityStats,
+        .register_protocol = hostRegisterProtocol,
+        .player_protocol = hostPlayerProtocol,
     };
 }
 
@@ -92,6 +95,33 @@ fn hostSecurityStats(context: *anyopaque, out: ?*abi.SecurityStats, capacity: us
     const len = @min(capacity, @sizeOf(abi.SecurityStats));
     stats.struct_size = @intCast(len);
     @memcpy(@as([*]u8, @ptrCast(result))[0..len], std.mem.asBytes(&stats)[0..len]);
+    return .ok;
+}
+
+fn hostRegisterProtocol(context: *anyopaque, adapter: ?*const abi.ProtocolAdapter) callconv(.c) abi.Status {
+    const loaded = from(context);
+    const owner = loaded.owner;
+    if (!Work.hosted) return .wrong_thread;
+    if (owner.initializing.load(.acquire) != loaded) return .too_late;
+    if (!owner.options.packets) return .unsupported;
+    const given = adapter orelse return .invalid_argument;
+    if (given.struct_size < @sizeOf(abi.ProtocolAdapter)) return .invalid_argument;
+    if (given.translate == null or given.raknet_version > std.math.maxInt(u8)) return .invalid_argument;
+    if (@as(u32, @bitCast(given.flags)) & ~@as(u32, @bitCast(abi.ProtocolFlags.supported)) != 0) return .unsupported;
+    // A client that opens with RequestNetworkSettings is answered in the native layout, which only the native protocol reads
+    if (!given.flags.login_first) return .unsupported;
+    if (given.protocol == native_protocol or owner.adapter(given.protocol) != null) return .invalid_argument;
+    for (owner.pending_adapters.items) |other| if (other.protocol == given.protocol) return .invalid_argument;
+    var copy = given.*;
+    copy.struct_size = @sizeOf(abi.ProtocolAdapter);
+    owner.pending_adapters.append(owner.gpa, copy) catch return .failed;
+    return .ok;
+}
+
+fn hostPlayerProtocol(context: *anyopaque, player: abi.Player, out: ?*u32) callconv(.c) abi.Status {
+    const result = out orelse return .invalid_argument;
+    const value = from(context).owner.handles.protocol(player) orelse return .stale_handle;
+    result.* = if (value == 0) native_protocol else value;
     return .ok;
 }
 

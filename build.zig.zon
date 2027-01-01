@@ -20,8 +20,8 @@
             .hash = "zig_raknet-0.4.0-1HPoUyoSEABQ8Kwk-2N_r-0dIeZ-3sWtxw_oiRaUtQf8",
         },
         .bedwire = .{
-            .url = "git+https://github.com/Bedrock-Phanatics/bedwire#2420db1a4a19b5b60a0606ccaa085dca43410f47",
-            .hash = "bedwire-0.10.0-6vrYrbKyIQAiWOwbTRQ0ELxl7zQl6of8EwWQOzsqZ7z9",
+            .url = "https://github.com/kittenlord137/bedwire/archive/0a0c41cbb237c346013a96e134bbd0ac6e878a64.tar.gz",
+            .hash = "bedwire-0.10.0-6vrYrdLUIQAfBDclSGYBhGqBzzFwKqHvSjFdc1xNncOV",
         },
         .zio = .{
             .url = "git+https://github.com/lalinsky/zio#c0a6b5877c9bbc71d2d2c0b3374ce7fa61a4ec12",

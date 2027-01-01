@@ -280,6 +280,8 @@ pub fn forwardToBackend(self: *Link, message: NetherNet.Message) !void {
             return err;
         };
         if (!self.announced) if (managed.identity) |identity| {
+            // Plugins learn the client's protocol before they hear of the login
+            if (managed.adapter) |adapter| if (self.env.events.plugins) |plugins| plugins.handles.setProtocol(self.player, adapter.protocol);
             self.announce(identity);
             // Only a verified player gets a backend connection or a place in a backend's count
             if (self.tried.count() == 0 and self.session.?.open()) try self.connect();

@@ -11,7 +11,7 @@ pub const max_manifest_bytes = 4096;
 pub const ManifestFn = *const fn (out: ?*Str) callconv(.c) Status;
 pub const no_backend: u32 = std.math.maxInt(u32);
 pub const no_worker: u32 = std.math.maxInt(u32);
-pub const api_revision: u32 = 10;
+pub const api_revision: u32 = 11;
 
 pub const ConnectionState = enum(u32) { connected, closing, disconnected, _ };
 pub const AuthenticationState = enum(u32) { pending, authenticated, disabled, unavailable, rejected, _ };
@@ -255,9 +255,10 @@ pub const Capabilities = packed struct(u64) {
     gameplay: bool = false,
     entities: bool = false,
     admission: bool = false,
-    _: u57 = 0,
+    protocols: bool = false,
+    _: u56 = 0,
 
-    pub const supported: Capabilities = .{ .events = true, .commands = true, .packets = true, .tasks = true, .gameplay = true, .entities = true, .admission = true };
+    pub const supported: Capabilities = .{ .events = true, .commands = true, .packets = true, .tasks = true, .gameplay = true, .entities = true, .admission = true, .protocols = true };
 };
 
 pub const LogLevel = enum(u32) { err, warn, info, debug, _ };
@@ -416,6 +417,65 @@ pub const BackendHealth = enum(u32) { unknown, healthy, unhealthy, _ };
 
 pub const PacketTarget = enum(u32) { player, backend, _ };
 
+/// How a protocol's session differs from the native one before any packet can be translated.
+pub const ProtocolFlags = packed struct(u32) {
+    /// The client opens with Login and implicit raw DEFLATE, without RequestNetworkSettings
+    login_first: bool = false,
+    /// Login carries a bare certificate chain in place of a Microsoft token
+    legacy_chain: bool = false,
+    /// AES-256-CFB8 in place of CTR
+    cfb8: bool = false,
+    /// ResourcePackClientResponse has a one byte status and a 16-bit pack count
+    fixed_pack_response: bool = false,
+    _: u28 = 0,
+
+    pub const supported: ProtocolFlags = .{ .login_first = true, .legacy_chain = true, .cfb8 = true, .fixed_pack_response = true };
+};
+
+pub const ProtocolSession = extern struct {
+    struct_size: u32 = @sizeOf(ProtocolSession),
+    protocol: u32,
+    worker: u32,
+};
+
+pub const TranslateResult = enum(u32) { pass, handled, fail, _ };
+
+/// Where a translation puts its packets. Only valid during the `translate` call that received it.
+pub const PacketSink = extern struct {
+    context: *anyopaque,
+    /// Room for one whole packet, header included, until `commit` or the next `reserve`. Null once the call's budget is spent.
+    reserve: *const fn (context: *anyopaque, capacity: usize) callconv(.c) ?[*]u8,
+    /// Queues the first `len` reserved bytes: for the player in the adapter's protocol, for the backend in the native one.
+    commit: *const fn (context: *anyopaque, target: PacketTarget, len: usize) callconv(.c) Status,
+};
+
+pub const Translation = extern struct {
+    struct_size: u32 = @sizeOf(Translation),
+    direction: Direction,
+    worker: u32,
+    id: u32,
+    player: Player,
+    state: ?*anyopaque,
+    bytes: Str,
+    sink: *const PacketSink,
+};
+
+/// Callbacks run on the session's worker and never overlap for one session.
+pub const ProtocolAdapter = extern struct {
+    struct_size: u32 = @sizeOf(ProtocolAdapter),
+    protocol: u32,
+    flags: ProtocolFlags = .{},
+    /// A RakNet version the listener should accept besides its own, or 0
+    raknet_version: u32 = 0,
+    user: ?*anyopaque = null,
+    /// `state` comes back in every translation and in `close`, which runs once for every successful `open`
+    open: ?*const fn (user: ?*anyopaque, session: *const ProtocolSession, state: *?*anyopaque) callconv(.c) Status = null,
+    close: ?*const fn (user: ?*anyopaque, state: ?*anyopaque) callconv(.c) void = null,
+    /// `from_player` packets arrive in the adapter's protocol and `from_backend` ones in the native protocol.
+    /// `pass` forwards the packet as it is, `handled` forwards only what was committed, `fail` ends the session.
+    translate: ?*const fn (user: ?*anyopaque, call: *const Translation) callconv(.c) TranslateResult = null,
+};
+
 pub const EventFn = *const fn (user: ?*anyopaque, event: *const Event, decision: ?*TransferDecision) callconv(.c) void;
 
 pub const Host = extern struct {
@@ -464,6 +524,10 @@ pub const Host = extern struct {
     list_players: *const fn (context: *anyopaque, out: ?[*]Player, capacity: usize, total: ?*usize) callconv(.c) Status,
     player_account: *const fn (context: *anyopaque, player: Player, out: ?*PlayerAccount, capacity: usize) callconv(.c) Status,
     security_stats: *const fn (context: *anyopaque, out: ?*SecurityStats, capacity: usize) callconv(.c) Status,
+    // Revision 11, inside init: clients of `adapter.protocol` may join, and their packets go through the adapter
+    register_protocol: *const fn (context: *anyopaque, adapter: ?*const ProtocolAdapter) callconv(.c) Status,
+    // Revision 11, any thread: the protocol the player's client speaks, the native one until its login is read
+    player_protocol: *const fn (context: *anyopaque, player: Player, out: ?*u32) callconv(.c) Status,
 
     pub fn has(self: *const Host, comptime field: std.meta.FieldEnum(Host)) bool {
         const name = @tagName(field);

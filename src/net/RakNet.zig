@@ -322,6 +322,8 @@ pub const Listener = struct {
         max_players: u32,
         status: ?StatusSource = null,
         handshakes_per_second_per_ip: u32 = 20,
+        /// RakNet versions to accept besides the current one, for clients a plugin adapts
+        additional_versions: []const u8 = &.{},
     };
 
     gpa: std.mem.Allocator,
@@ -367,6 +369,7 @@ pub const Listener = struct {
             .server_guid = guid,
             .advertisement = "",
             .handshake_timeout_ms = handshake_timeout_ms,
+            .additional_protocol_versions = options.additional_versions,
             .offline_rate_per_second = options.handshakes_per_second_per_ip,
             .offline_burst = options.handshakes_per_second_per_ip *| 2,
         });

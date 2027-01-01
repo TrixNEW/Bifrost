@@ -23,7 +23,8 @@ Plugins are single shared libraries with embedded `plugin.toml` metadata, descri
 need; subscriptions and commands can't be added later. Returning anything but `OK` unloads the plugin and fails
 startup. Bifrost refuses a plugin whose `abi_version` differs from `BIFROST_ABI_VERSION`, whose `struct_size` is
 smaller than it knows, or that asks for a capability bit it doesn't know. It also refuses one that subscribes to
-events, hooks packets or registers commands without declaring `EVENTS`, `PACKETS` or `COMMANDS`, and `spawn_task`
+events, hooks packets, registers commands or registers a protocol without declaring `EVENTS`, `PACKETS`, `COMMANDS`
+or `PROTOCOLS`, and `spawn_task`
 returns `UNSUPPORTED` without `TASKS`. `GAMEPLAY` and `ENTITIES` switch on the matching tracking described in
 [Gameplay and entity information](#gameplay-and-entity-information). Whatever a refused plugin registered is dropped with it. `spawn_task` and
 `post` also return `UNSUPPORTED` until initialization, metadata validation and registration all succeed, including
@@ -69,10 +70,10 @@ never inside it.
 
 | host function | where it may be called |
 |---|---|
-| `log`, `worker_count`, `backend_count`, `backend_name`, `player_name`, `player_info`, `player_account`, `security_stats`, `send_message`, `send_packet`, `post`, `disconnect`, `request_transfer` | any thread |
+| `log`, `worker_count`, `backend_count`, `backend_name`, `player_name`, `player_info`, `player_account`, `player_protocol`, `security_stats`, `send_message`, `send_packet`, `post`, `disconnect`, `request_transfer` | any thread |
 | `network_stats`, `player_gameplay`, `find_entity`, `list_entities` | a callback on this player's worker, use `post` from other threads |
 | `transfer`, `spawn_task` | inside a callback Bifrost is running |
-| `subscribe`, `subscribe_packet`, `register_command`, `register_command_info`, `set_description` | inside `bifrost_plugin_init` |
+| `subscribe`, `subscribe_packet`, `register_command`, `register_command_info`, `set_description`, `register_protocol` | inside `bifrost_plugin_init` |
 
 A restricted call made from your own thread returns `WRONG_THREAD` and does nothing. To act on a player from your
 own thread, `post` to their worker and make the call from the `done` callback.
@@ -457,6 +458,45 @@ verified, so `BACKEND_SELECTED` now follows `PLAYER_AUTHENTICATED` instead of pr
 login with `HOLD_LOGIN` still overlaps the dial. Passthrough order is unchanged. An account that logs in again ends
 its older session, which sees `PLAYER_DISCONNECTED` as usual.
 
+## Protocol adapters
+
+API revision 11 lets a plugin admit clients of one more protocol. Declare `BIFROST_CAPABILITY_PROTOCOLS` and call
+`register_protocol` inside init with a `bifrost_protocol_adapter`: the protocol number, the flags that describe its
+session, and `open`, `close` and `translate`. Bifrost copies the struct. It needs managed mode, and a protocol can
+have one adapter.
+
+Bifrost keeps doing everything it does for a native session: framing, compression, encryption, login verification,
+limits, transfers and plugin hooks. All of that, and every other plugin, only ever sees native packets. The adapter
+sits at the edge of the player's connection:
+
+| direction | input | committed for `TO_BACKEND` | committed for `TO_PLAYER` |
+|---|---|---|---|
+| `FROM_PLAYER` | one packet in the adapter's protocol | native packets, handled as if the client had sent them | packets in the adapter's protocol, sent straight back |
+| `FROM_BACKEND` | one native packet, after hooks and ID rewrites | native packets for the backend, unseen by hooks like an injection | packets in the adapter's protocol |
+
+`translate` returns `PASS` to forward the input unchanged, `HANDLED` to forward only what it committed (nothing
+drops the packet) or `FAIL` to end the session. To emit a packet, `reserve` its largest possible size, write the
+whole packet with its header into the returned memory and `commit` the length used. `reserve` returns `NULL` past
+`max_packet_bytes` or once a call has committed twice `max_batch_bytes`. The sink and the input are only valid
+during the call. Callbacks for one session never overlap and run on its worker; `state` from `open` comes back in
+each call and in `close`, which runs once per successful `open`, also when the login later fails.
+
+The flags tell Bifrost how the session starts, since that happens before any packet can be translated:
+
+| flag | meaning |
+|---|---|
+| `LOGIN_FIRST` | the client opens with Login under implicit raw DEFLATE, without RequestNetworkSettings. Required for now: a client that opens with RequestNetworkSettings is answered in the native layout |
+| `LEGACY_CHAIN` | Login carries a bare certificate chain, verified against Mojang's current and previous root keys, instead of a Microsoft token |
+| `CFB8` | the session encrypts with AES-256-CFB8 instead of CTR |
+| `FIXED_PACK_RESPONSE` | ResourcePackClientResponse has a one byte status and a 16-bit pack count |
+
+The packets the session layer reads itself must keep their native IDs and leading fields in the adapter's protocol:
+Login, PlayStatus, both handshakes, Disconnect, the resource pack packets, StartGame's two actor IDs,
+RequestChunkRadius's ID, ClientCacheStatus's ID and SetLocalPlayerAsInitialised. `raknet_version` adds a RakNet
+version to the RakNet listener. `player_protocol` reports a player's protocol from any thread, and the native one
+for everyone else. Sessions with an adapter never use the opaque relay; native sessions are untouched apart from one
+null check per batch. The counters `adapted_sessions_total` and `adapter_failures_total` are in the metrics.
+
 ## Known limitations
 
 - Plugins load once at startup and unload at shutdown. There is no hot reload, and a crashing or hanging plugin
@@ -479,7 +519,7 @@ its older session, which sees `PLAYER_DISCONNECTED` as usual.
 
 - `BIFROST_ABI_VERSION` changes only for a breaking change. Each side checks the other's `abi_version` and refuses
   a mismatch: Bifrost returns an error for the plugin, a plugin should return `INCOMPATIBLE`.
-- `BIFROST_API_REVISION` identifies the header's additive API revision, currently 10.
+- `BIFROST_API_REVISION` identifies the header's additive API revision, currently 11.
   Hosts from revision 7 expose `revision` at the end of the table. Check `BIFROST_HOST_HAS(host, revision)`
   before reading it. Continue checking each optional function with `BIFROST_HOST_HAS`. Keep the host pointer rather than copying a newer
   header's entire table from an older host. New player/network snapshot layouts are fixed in v1.
@@ -497,6 +537,9 @@ its older session, which sees `PLAYER_DISCONNECTED` as usual.
 - Enums and status codes can gain values; treat unknown ones as "not for me" rather than as errors.
 
 ## Verification
+
+API revision 11 adds [protocol adapters](#protocol-adapters): `register_protocol`, `player_protocol` and the
+`PROTOCOLS` capability. Nothing existing changed layout.
 
 API revision 10 adds `security_stats` and `PROTECTION_CHANGED`, and dials managed backends after verification.
 To migrate, rebuild against the new header; nothing existing changed layout. A plugin that relied on

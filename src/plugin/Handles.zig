@@ -36,6 +36,8 @@ const Slot = struct {
     info: abi.PlayerInfo = .{},
     account: abi.PlayerAccount = .{},
     connected_ns: u64 = 0,
+    // 0 stands for the native protocol, which this file doesn't know
+    protocol: u32 = 0,
 };
 
 lock: Spin = .{},
@@ -62,6 +64,7 @@ pub fn acquire(self: *Handles, gpa: std.mem.Allocator, to: Route) !abi.Player {
     slot.name_len = 0;
     slot.info = .{ .worker = to.worker };
     slot.account = .{};
+    slot.protocol = 0;
     slot.connected_ns = connected_ns;
     return handle(index, slot.generation);
 }
@@ -122,6 +125,21 @@ pub fn setAccount(self: *Handles, player: abi.Player, playfab_created_s: ?i64) v
     defer self.lock.unlock();
     _, const slot = self.find(player) orelse return;
     slot.account = if (playfab_created_s) |created| .{ .available = abi.account_playfab_created, .playfab_created_s = created } else .{};
+}
+
+pub fn setProtocol(self: *Handles, player: abi.Player, value: u32) void {
+    self.lock.lock();
+    defer self.lock.unlock();
+    _, const slot = self.find(player) orelse return;
+    slot.protocol = value;
+}
+
+/// 0 while the player speaks the native protocol.
+pub fn protocol(self: *Handles, player: abi.Player) ?u32 {
+    self.lock.lock();
+    defer self.lock.unlock();
+    _, const slot = self.find(player) orelse return null;
+    return slot.protocol;
 }
 
 pub fn copyAccount(self: *Handles, player: abi.Player, out: *abi.PlayerAccount) bool {

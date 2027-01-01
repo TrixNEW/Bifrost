@@ -458,7 +458,9 @@ const Batch = struct {
                 .not_plugin => {},
                 .ran => return null,
                 .denied => {
-                    self.managed.sendText(self.ends, "You don't have permission to use this command.") catch {};
+                    self.managed.sendText(self.ends, "You don't have permission to use this command.") catch |err| {
+                        if (err == error.UntranslatablePacket) return err;
+                    };
                     return null;
                 },
             }

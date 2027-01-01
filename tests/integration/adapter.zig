@@ -83,12 +83,17 @@ const Old = struct {
             if (call.id != game) return .pass;
             const payload = bytes[2..];
             if (std.mem.eql(u8, payload, "break")) return .fail;
+            if (std.mem.eql(u8, payload, "message")) {
+                if (api.send_message(api.context, call.player, .of("hello")) != .ok) return .pass;
+                return .handled;
+            }
             if (std.mem.eql(u8, payload, "drop")) return .handled;
             // Answered without the backend hearing of it
             if (std.mem.eql(u8, payload, "ping")) return if (emit(call, .player, game, &.{"pong"})) .handled else .fail;
             if (std.mem.eql(u8, payload, "twice") and !emit(call, .backend, game, &.{"first"})) return .fail;
             return if (emit(call, .backend, game, &.{ "up:", payload })) .handled else .fail;
         }
+        if (call.id == protocol.Current.packetId(.text).?) return .fail;
         if (call.id != game) return .pass;
         const payload = bytes[2..];
         // Something the old client can't answer itself
@@ -274,6 +279,10 @@ fn adapterClosed(_: void) bool {
 }
 
 test "an adapter that can't translate a packet ends that session only" {
+    for ([_][]const u8{ "break", "message" }) |trigger| try expectAdapterFailure(trigger);
+}
+
+fn expectAdapterFailure(trigger: []const u8) !void {
     var plugins: bifrost.Plugins = try .init(gpa, &.{}, .{});
     defer plugins.deinit();
     var rig: Rig = undefined;
@@ -281,7 +290,7 @@ test "an adapter that can't translate a packet ends that session only" {
     defer rig.deinit();
     const old = try joinOld(&rig);
     defer old.destroy();
-    try say(old, "break");
+    try say(old, trigger);
     try rig.waitFor(.adapter_failures, 1);
     try rig.pumpUntil({}, adapterClosed);
     try rig.player.echo("still here");

@@ -274,6 +274,7 @@ pub fn forwardToBackend(self: *Link, message: NetherNet.Message) !void {
         // Mid-transfer the old backend can be gone already, and the player waits on the target
         if (self.backend == null and !self.dial.pending and !managed.moving and self.tried.count() != 0) return error.BackendClosed;
         managed.fromPlayer(self.ends(), payload) catch |err| {
+            if (err == error.UntranslatablePacket) return err;
             // A send can find the old backend gone before reading it does
             if (self.backend) |*backend| if (!backend.connected() and self.orphan(err)) return;
             if (managed.identity == null and (managed.player_phase == .login or managed.player_phase == .handshake)) self.authentication = if (err == error.OutOfMemory or err == error.ServerBusy) .unavailable else .rejected;
@@ -318,7 +319,10 @@ pub fn sendMessage(self: *Link, text: []const u8) !void {
     if (self.session == null) return error.NotInGame;
     const session = &self.session.?;
     if (!session.open() or !managed.inGame()) return error.NotInGame;
-    try managed.sendText(self.ends(), text);
+    managed.sendText(self.ends(), text) catch |err| {
+        if (err == error.UntranslatablePacket) return self.fail(err);
+        return err;
+    };
 }
 
 pub fn disconnect(self: *Link, reason: []const u8) abi.Status {

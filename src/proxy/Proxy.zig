@@ -521,6 +521,7 @@ fn serviceReady(self: *Proxy) error{Canceled}!void {
             self.retire(link);
         }
     }
+    if (self.scheduler.iris) |iris| iris.flush();
 }
 
 fn retire(self: *Proxy, link: *Link) void {

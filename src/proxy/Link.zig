@@ -591,7 +591,7 @@ fn pumpBackend(self: *Link) void {
     if (self.backlogged_since_ms != null and !self.playerBacklogged()) self.backlogged_since_ms = null;
     var drained = false;
     var paused = false;
-    for (0..max_messages_per_turn) |_| {
+    for (0..max_messages_per_turn) |i| {
         if (self.stalled()) {
             paused = true;
             break;
@@ -606,6 +606,8 @@ fn pumpBackend(self: *Link) void {
             drained = true;
             break;
         };
+        // Flush input before the first backend frame can start expensive encoding.
+        if (i == 0) if (self.env.scheduler.iris) |iris| iris.flush();
         self.onBackendMessage(message);
         if (self.backend_error != null) break;
     }
@@ -622,6 +624,77 @@ fn pumpBackend(self: *Link) void {
         return self.env.stats.bump(.hold_pauses, 1);
     }
     if (!drained) self.env.scheduler.schedule(self);
+}
+
+test "Iris flushes player input before processing the first backend frame" {
+    const Iris = @import("../net/Iris.zig");
+    if (!Iris.supported) return error.SkipZigTest;
+    const t = std.testing;
+    const loop = try @import("iris").Loop.init(t.allocator, .{ .max_connections = 2 });
+    defer loop.deinit();
+    const listener = try loop.listen(.{ .endpoint = .{ .tcp = .{ .ip4 = .loopback(0) } }, .security = .insecure_plaintext });
+    const conn = try loop.connect(.{ .endpoint = .{ .tcp = loop.listenerAddress(listener).? }, .security = .insecure_plaintext });
+    var opened: usize = 0;
+    var client: @import("iris").Conn = undefined;
+    for (0..100) |_| {
+        loop.poll(10);
+        while (loop.next()) |event| switch (event) {
+            .opened => |peer| {
+                if (peer.listener != null) client = peer.conn;
+                opened += 1;
+            },
+            .closed => return error.ConnectionClosed,
+            else => {},
+        };
+        if (opened == 2) break;
+    }
+    try t.expectEqual(2, opened);
+    var iris: Iris = .{ .loop = loop, .gpa = t.allocator, .io = t.io, .budget = undefined, .key = undefined, .backends = &.{}, .timeout = 0 };
+    var backend: Iris.Channel = .{
+        .owner = &iris,
+        .handle = conn,
+        .backend = undefined,
+        .notify = undefined,
+        .deadline = 0,
+        .storage = .init(t.allocator),
+        .rx = .init(64, 3 << 20, null),
+        .tx = .init(64, 3 << 20, null),
+    };
+    var player = backend;
+    player.handle = client;
+    defer backend.storage.deinit();
+    defer player.storage.deinit();
+    defer backend.tx.deinit(t.allocator);
+    defer player.tx.deinit(t.allocator);
+    try player.rx.push(player.storage.allocator(), "move");
+    try backend.rx.push(backend.storage.allocator(), "reply");
+    var scheduler: Scheduler = .{ .io = t.io, .iris = &iris };
+    var stats: Stats = .{};
+    var env: Env = undefined;
+    env.io = t.io;
+    env.scheduler = &scheduler;
+    env.stats = &stats;
+    env.events.plugins = null;
+    var link: Link = .{
+        .env = &env,
+        .session = .{ .connection = .{ .iris = &player } },
+        .backend = .{ .connection = .{ .iris = &backend } },
+        .address = .{ .ip4 = .loopback(0) },
+        .pending = .init(0, 0, null),
+        .observer = .{ .watching = false, .tap = undefined, .inbound = undefined },
+        .created_ms = 0,
+        .stage_since_ms = 0,
+        .pending_login = false,
+    };
+    try link.service();
+    try t.expectEqual(1, stats.messages_to_player);
+    try t.expectEqual(0, loop.queued(conn).?);
+    try t.expect(iris.dirty);
+    try t.expect(loop.queued(client).? > 0);
+    iris.flush();
+    try t.expect(!iris.dirty);
+    try t.expectEqual(0, loop.queued(client).?);
+    try t.expect(!scheduler.hasReady());
 }
 
 // A backend's Transfer to another backend waits for any transfer underway and for the player to be in game. A kick

@@ -13,7 +13,7 @@ pub fn validate(target: abi.PacketTarget, bytes: []const u8) abi.Status {
     if (packet.header.sender_subclient != 0 or packet.header.target_subclient != 0) return .unsupported;
     switch (protocol.Current.packetKind(packet.header.packet_id) orelse return .unsupported) {
         .text, .player_skin => {},
-        .toast_request, .network_stack_latency, .correct_player_move_prediction, .update_block, .set_actor_data, .inventory_slot, .modal_form_request => if (target != .player) return .unsupported,
+        .toast_request, .network_stack_latency, .correct_player_move_prediction, .move_player, .update_block, .set_actor_data, .inventory_slot, .modal_form_request => if (target != .player) return .unsupported,
         .request_chunk_radius, .script_message => if (target != .backend) return .unsupported,
         else => return .unsupported,
     }
@@ -22,6 +22,7 @@ pub fn validate(target: abi.PacketTarget, bytes: []const u8) abi.Status {
         .request_chunk_radius => |request| if (request.chunk_radius < 0) return .invalid_argument,
         // Movement authority plugins correct the player itself; vehicles and non-finite positions are refused
         .correct_player_move_prediction => |correction| if (correction.prediction_type != .player or !finite(correction)) return .invalid_argument,
+        .move_player => |move| if (!validSetback(move)) return .invalid_argument,
         // A client shown a form it cannot parse closes it, so only well formed JSON reaches it
         .modal_form_request => |form| if (form.form_ui_json.len > max_form_bytes or !validJson(form.form_ui_json)) return .invalid_argument,
         else => {},
@@ -37,11 +38,63 @@ fn validJson(text: []const u8) bool {
     return std.json.validate(fixed.allocator(), text) catch false;
 }
 
+fn validSetback(move: protocol.packets.move_player.Packet) bool {
+    // The current protocol calls reset (wire mode 1) respawn.
+    if (move.position_mode != .teleport and move.position_mode != .respawn) return false;
+    const values = [_]f32{ move.position.x, move.position.y, move.position.z, move.rotation.x, move.rotation.y, move.y_head_rotation };
+    for (values) |value| if (!@import("std").math.isFinite(value)) return false;
+    return true;
+}
+
 fn finite(correction: protocol.packets.correct_player_move_prediction.Packet) bool {
     const std = @import("std");
     const values = [_]f32{ correction.pos.x, correction.pos.y, correction.pos.z, correction.pos_delta.x, correction.pos_delta.y, correction.pos_delta.z, correction.rotation.x, correction.rotation.y };
     for (values) |value| if (!std.math.isFinite(value)) return false;
     return true;
+}
+
+test "MovePlayer injection accepts only finite player-bound teleport and reset packets" {
+    const std = @import("std");
+    const testing = std.testing;
+    var move: protocol.packets.move_player.Packet = .{
+        .player_runtime_id = 7,
+        .position = .{ .x = -1, .y = 65.621, .z = 2 },
+        .rotation = .{ .x = 15, .y = -90 },
+        .y_head_rotation = 30,
+        .position_mode = .teleport,
+        .on_ground = true,
+        .riding_runtime_id = 0,
+        .teleport_data = .{ .teleportation_cause = 0, .source_actor_type = 0 },
+        .tick = 120,
+    };
+    var buffer: [64]u8 = undefined;
+    const encode = struct {
+        fn packet(buf: []u8, value: protocol.packets.move_player.Packet) ![]const u8 {
+            var writer = protocol.Writer.init(buf);
+            try protocol.typed.encode(&writer, .{ .header = .{ .packet_id = protocol.Current.packetId(.move_player).? }, .packet = .{ .move_player = value } });
+            return writer.written();
+        }
+    }.packet;
+    for ([_]u8{ 2, 1 }) |mode| {
+        move.position_mode = @fromBackingInt(mode);
+        if (mode == 1) move.teleport_data = null;
+        const bytes = try encode(&buffer, move);
+        try testing.expectEqual(abi.Status.ok, validate(.player, bytes));
+        try testing.expectEqual(abi.Status.unsupported, validate(.backend, bytes));
+        for (0..bytes.len) |len| try testing.expectEqual(abi.Status.invalid_argument, validate(.player, bytes[0..len]));
+    }
+    for ([_]*f32{ &move.position.x, &move.position.y, &move.position.z, &move.rotation.x, &move.rotation.y, &move.y_head_rotation }) |field| {
+        const saved = field.*;
+        defer field.* = saved;
+        for ([_]f32{ std.math.nan(f32), std.math.inf(f32), -std.math.inf(f32) }) |bad| {
+            field.* = bad;
+            try testing.expectEqual(abi.Status.invalid_argument, validate(.player, try encode(&buffer, move)));
+        }
+    }
+    for ([_]u8{ 0, 3, 4, 255 }) |mode| {
+        move.position_mode = @fromBackingInt(mode);
+        try testing.expectEqual(abi.Status.invalid_argument, validate(.player, try encode(&buffer, move)));
+    }
 }
 
 test "movement corrections can only be injected into players, for the player itself" {
@@ -268,6 +321,7 @@ test "native packet codec and injection fuzz round trips" {
                         .text, .player_skin => {},
                         .toast_request, .network_stack_latency, .update_block, .set_actor_data, .inventory_slot => try std.testing.expect(target == .player),
                         .correct_player_move_prediction => |correction| try std.testing.expect(target == .player and correction.prediction_type == .player and finite(correction)),
+                        .move_player => |move| try std.testing.expect(target == .player and validSetback(move)),
                         .modal_form_request => |form| try std.testing.expect(target == .player and form.form_ui_json.len <= max_form_bytes and validJson(form.form_ui_json)),
                         .script_message => try std.testing.expect(target == .backend),
                         .request_chunk_radius => |radius| try std.testing.expect(target == .backend and radius.chunk_radius >= 0),

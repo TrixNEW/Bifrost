@@ -26,6 +26,7 @@ backends: []const Backend,
 tls: [Config.max_backends]?*Tls = @splat(null),
 timeout: u32,
 channels: std.AutoHashMapUnmanaged(Conn, *Channel) = .empty,
+dirty: bool = false,
 
 pub fn create(gpa: std.mem.Allocator, io: std.Io, config: *const Config, budget: *Budget, key: ?*const Ecdsa.KeyPair) !?*Iris {
     if (!config.usesIris()) return null;
@@ -88,6 +89,13 @@ pub fn destroy(self: *Iris) void {
 
 pub fn wake(self: *Iris) void {
     if (supported) self.loop.wake();
+}
+
+// Loop.flush reads the clock even on an empty dirty list. Skip idle links.
+pub fn flush(self: *Iris) void {
+    if (!supported or !self.dirty) return;
+    self.loop.flush();
+    self.dirty = false;
 }
 
 fn pollLoop(loop: *Loop, timeout: i32) error{Canceled}!void {
@@ -253,7 +261,11 @@ pub const Channel = struct {
     fn receive(self: *Channel, data: []const u8) !void {
         if (self.failure != null) return;
         if (!self.ready and clock.ms(self.owner.io) >= self.deadline) return error.Timeout;
-        if (!self.auth.sent) return self.auth.respond(self.owner.io, self.owner.loop, self.handle, self.owner.key, data, false);
+        if (!self.auth.sent) {
+            try self.auth.respond(self.owner.io, self.owner.loop, self.handle, self.owner.key, data, false);
+            self.owner.dirty = true;
+            return;
+        }
         if (!self.ready) {
             _ = try self.auth.verify(self.backend.identity_key.?, data, false);
             self.ready = true;
@@ -290,7 +302,10 @@ pub const Channel = struct {
         if (self.failure != null) return error.BackendClosed;
         errdefer self.fail(error.BackendClosed);
         if (self.tx.items().len == 0) {
-            if (self.owner.loop.send(self.handle, data)) |_| return else |err| if (err != error.WouldBlock) return err;
+            if (self.owner.loop.send(self.handle, data)) |_| {
+                self.owner.dirty = true;
+                return;
+            } else |err| if (err != error.WouldBlock) return err;
         }
         try self.tx.push(self.owner.gpa, data);
     }
@@ -303,6 +318,7 @@ pub const Channel = struct {
                 error.WouldBlock => return,
                 else => return err,
             };
+            self.owner.dirty = true;
             sent += 1;
         }
     }

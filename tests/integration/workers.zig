@@ -16,6 +16,16 @@ fn workersConfig(backend: std.Io.net.IpAddress, count: u8) !bifrost.Config {
     return result;
 }
 
+fn expectRefused(running: *Running, reason: bifrost.Admission.Reason) !void {
+    // The proxy can close a refused connection before the client finishes negotiating.
+    if (Player.connect(io, running.address())) |connected| {
+        var extra = connected;
+        defer extra.deinit();
+        try extra.awaitClosed();
+    } else |err| if (err != error.ConnectionClosed) return err;
+    try std.testing.expectEqual(@as(u64, 1), running.proxy.admission.counters.refused.getPtr(reason).load(.monotonic));
+}
+
 test "max_players is shared by proxies using one admission" {
     var backend: Backend = undefined;
     try backend.start(io, .{});
@@ -36,9 +46,7 @@ test "max_players is shared by proxies using one admission" {
     defer second.deinit();
     try second.roundTrip("\xfehello");
 
-    var rejected: Player = try .connect(io, proxies[1].address());
-    defer rejected.deinit();
-    try rejected.awaitClosed();
+    try expectRefused(&proxies[1], .server_full);
 
     first.deinit();
     first_alive = false;
@@ -147,17 +155,14 @@ test "max_players_per_ip turns away extra players from one address" {
     try running.start(io, proxy_config, .{});
     defer running.deinit();
 
-    var players: [2]Player = undefined;
-    for (&players) |*player| player.* = try .connect(io, running.address());
-    defer for (&players) |*player| player.deinit();
-    for (&players) |*player| try player.roundTrip("\xfehello");
+    var first: Player = try .connect(io, running.address());
+    defer first.deinit();
+    var second: Player = try .connect(io, running.address());
+    defer second.deinit();
+    try first.roundTrip("\xfehello");
+    try second.roundTrip("\xfehello");
 
-    // A turned-away player can lose the race and see its dial fail instead of the close
-    if (Player.connect(io, running.address())) |connected| {
-        var extra = connected;
-        defer extra.deinit();
-        try extra.awaitClosed();
-    } else |_| {}
+    try expectRefused(&running, .address_full);
 
     running.stop();
     try std.testing.expectEqual(@as(u64, 2), running.stats().sessions_accepted);
@@ -175,6 +180,45 @@ fn scrape(address: std.Io.net.IpAddress, request: []const u8, buffer: []u8) ![]c
     var reader = stream.reader(io, &read_buffer);
     const len = try reader.interface.readSliceShort(buffer);
     return buffer[0..len];
+}
+
+test "an occupied metrics port does not prevent player traffic" {
+    var vtable = io.vtable.*;
+    vtable.netListenIp = struct {
+        fn listen(data: ?*anyopaque, address: *const std.Io.net.IpAddress, options: std.Io.net.IpAddress.ListenOptions) std.Io.net.IpAddress.ListenError!std.Io.net.Socket {
+            if (address.getPort() == 9100) return error.AddressInUse;
+            return io.vtable.netListenIp(data, address, options);
+        }
+    }.listen;
+    var blocked = io;
+    blocked.vtable = &vtable;
+    var backend: Backend = undefined;
+    try backend.start(io, .{});
+    defer backend.deinit();
+    var config = try workersConfig(backend.address(), 1);
+    config.metrics_bind = .{ .ip4 = .loopback(9100) };
+    var running: RunningWorkers = undefined;
+    try running.start(blocked, config);
+    defer running.deinit();
+    try std.testing.expect(running.workers.metricsAddress() == null);
+    try std.testing.expect(running.workers.proxies[0].env.timings == null);
+    var player: Player = try .connect(io, running.address());
+    defer player.deinit();
+    try player.roundTrip("\xfehello");
+}
+
+test "metrics can serve counters without recording timings" {
+    var config = try workersConfig(fixtures.nowhere, 1);
+    config.metrics_bind = fixtures.loopback;
+    config.metrics_timings = false;
+    var running: RunningWorkers = undefined;
+    try running.start(io, config);
+    defer running.deinit();
+    try std.testing.expect(running.workers.proxies[0].env.timings == null);
+    var buffer: [64 * 1024]u8 = undefined;
+    const page = try scrape(running.workers.metricsAddress().?, "GET /metrics HTTP/1.1\r\n\r\n", &buffer);
+    try std.testing.expect(std.mem.indexOf(u8, page, "bifrost_players_online 0\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "_bucket{") == null);
 }
 
 test "the metrics endpoint serves Prometheus text and refuses other paths" {
@@ -212,5 +256,12 @@ test "the metrics endpoint serves Prometheus text and refuses other paths" {
 
     const missing = try scrape(address, "GET / HTTP/1.1\r\n\r\n", &buffer);
     try std.testing.expect(std.mem.startsWith(u8, missing, "HTTP/1.1 404 Not Found\r\n"));
+    const stalled = try address.connect(io, .{ .mode = .stream });
+    defer stalled.close(io);
+    var partial: [64]u8 = undefined;
+    var incomplete = stalled.writer(io, &partial);
+    try incomplete.interface.writeAll("GET /metrics HTTP/1.1\r\n");
+    try incomplete.interface.flush();
     try running.stop();
+    try std.testing.expect(running.workers.metricsAddress() == null);
 }

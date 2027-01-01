@@ -29,6 +29,13 @@ What's open as of 2.0.0-rc.16. Details live in the linked docs.
   after a few seconds per step, and legacy `PlayerAction(ChangedDimension)` acks still count. Which client builds
   answer which way, beyond the ones tested, hasn't been mapped.
 
+## RakNet
+
+- **Not tried with a real client or backend yet.** The tests use raknet-zig's own client and server on both ends, on
+  Linux. Try a vanilla client and your backend before relying on it.
+- **Only Bifrost's own Minecraft version joins.** RakNet carries the same packets as NetherNet, so an old client that
+  only speaks RakNet still needs its packets translated, which Bifrost doesn't do.
+
 ## Limits of the design
 
 - **Passthrough doesn't forward the player's IP**, so backends see Bifrost's address. Managed mode does. See

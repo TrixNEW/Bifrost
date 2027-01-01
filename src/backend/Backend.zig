@@ -81,6 +81,27 @@ pub const Address = union(enum) {
         };
     }
 
+    /// For transports that connect without a stream. The first address wins, IPv4 before IPv6.
+    pub fn resolve(self: *const Address, io: std.Io) HostName.LookupError!IpAddress {
+        const host = switch (self.*) {
+            .ip => |ip| return ip,
+            .hostname => |*hostname| hostname,
+        };
+        var storage: [32]HostName.LookupResult = undefined;
+        var results: std.Io.Queue(HostName.LookupResult) = .init(&storage);
+        var name_buffer: [HostName.max_len]u8 = undefined;
+        // Can't block, the queue has room for everything one lookup returns
+        try host.host().lookup(io, &results, .{ .port = host.port, .canonical_name_buffer = &name_buffer });
+        var found: ?IpAddress = null;
+        while (results.getOneUncancelable(io)) |result| switch (result) {
+            .address => |address| if (found == null or (found.? == .ip6 and address == .ip4)) {
+                found = address;
+            },
+            .canonical_name => {},
+        } else |_| {}
+        return found orelse error.UnknownHostName;
+    }
+
     pub fn format(self: Address, w: *std.Io.Writer) std.Io.Writer.Error!void {
         switch (self) {
             .ip => |ip| try ip.format(w),
@@ -89,7 +110,16 @@ pub const Address = union(enum) {
     }
 };
 
-pub const Transport = enum { nethernet, iris_unix, iris_tls };
+pub const Transport = enum {
+    nethernet,
+    iris_unix,
+    iris_tls,
+    raknet,
+
+    pub fn isIris(self: Transport) bool {
+        return self == .iris_unix or self == .iris_tls;
+    }
+};
 
 pub const max_iris_paths = 384;
 
@@ -100,6 +130,8 @@ max_players: u32 = 0,
 draining: bool = false,
 identity_key: ?nethernet.sdp_identity.Key = null,
 transport: Transport = .nethernet,
+// Bedrock's own encryption, for RakNet backends only
+encryption: bool = true,
 iris_pin: [32]u8 = @splat(0),
 iris_paths: [max_iris_paths]u8 = undefined,
 iris_ends: [3]u16 = @splat(0),

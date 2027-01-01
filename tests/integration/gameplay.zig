@@ -27,8 +27,17 @@ const Tracker = struct {
         api = host;
         plugin.name = .of("tracker");
         plugin.plugin_version = .of("1");
-        plugin.capabilities = .{ .events = true, .gameplay = true, .entities = true };
-        return host.subscribe(host.context, .player_connected, connected, null);
+        plugin.capabilities = .{ .events = true, .packets = true, .gameplay = true, .entities = true };
+        const subscribed = host.subscribe(host.context, .player_connected, connected, null);
+        if (subscribed != .ok) return subscribed;
+        return host.subscribe_packet(host.context, .from_player, protocol.Current.packetId(.player_auth_input).?, .in_game, .{ .validated = true }, replaceInput, null);
+    }
+
+    fn replaceInput(_: ?*anyopaque, packet: *abi.Packet) callconv(.c) abi.PacketAction {
+        const out = packet.replacement.?[0..packet.replacement_capacity];
+        const bytes = authInput(out, .{ .x = 3, .y = 65, .z = 4 }, &.{ .handledteleport, .sprinting }) catch return .pass;
+        packet.replacement_len = bytes.len;
+        return .replace;
     }
 
     fn initBlind(host: *const abi.Host, plugin: *abi.Plugin) callconv(.c) abi.Status {
@@ -120,7 +129,8 @@ test "gameplay and entity tracking follow the client across moves, spawns and a 
     try std.testing.expectEqual(abi.Status.not_found, Tracker.found_status);
 
     var buffers: [4][256]u8 = undefined;
-    try rig.player.send(&.{try authInput(&buffers[0], .{ .x = 3, .y = 65, .z = 4 }, &.{ .handledteleport, .sprinting })});
+    // Tracking must see the replacement, even when a hook already validated the original input.
+    try rig.player.send(&.{try authInput(&buffers[0], .{ .x = 2, .y = 65, .z = 4 }, &.{})});
     try rig.expectOn(&rig.a);
     try Tracker.query(0);
     try std.testing.expectEqual(abi.PositionSource.client, Tracker.state.position_source);
@@ -170,6 +180,30 @@ test "gameplay and entity tracking follow the client across moves, spawns and a 
     try std.testing.expectEqual(@as(u64, 1 << 3), Tracker.state.effects[0]);
 
     const player = Tracker.handle();
+    // A plugin setback after a transfer uses the client's original runtime ID.
+    const setback = try sample.typedPacket(&buffers[0], .{ .move_player = .{
+        .player_runtime_id = own,
+        .position = .{ .x = 105, .y = 71, .z = -5 },
+        .rotation = .{ .x = 20, .y = 70 },
+        .y_head_rotation = 80,
+        .position_mode = .teleport,
+        .on_ground = true,
+        .riding_runtime_id = 0,
+        .teleport_data = null,
+        .tick = 42,
+    } });
+    const previous = Tracker.state.sampled_at_ms;
+    try std.testing.expectEqual(abi.Status.ok, Tracker.api.send_packet(Tracker.api.context, player, .player, .of(setback), null, null));
+    {
+        var packets = try rig.player.receive();
+        defer packets.deinit();
+        try std.testing.expectEqualSlices(u8, setback, (packets.next() orelse return error.NoSetback).bytes);
+    }
+    try Tracker.query(0);
+    try std.testing.expectEqual(abi.Vec3{ .x = 105, .y = 71, .z = -5 }, Tracker.state.position);
+    try std.testing.expectEqual(@as(u32, 1), Tracker.state.teleport_pending);
+    try std.testing.expect(Tracker.state.position_at_ms >= previous and Tracker.state.position_at_ms <= Tracker.state.sampled_at_ms);
+
     rig.player.destroy();
     rig.player = try managed.Player.connect(io, rig.running.address(), 3);
     for (0..500) |_| {

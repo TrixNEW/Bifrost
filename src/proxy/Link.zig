@@ -5,6 +5,7 @@ const Dial = @import("../backend/Dial.zig");
 const Router = @import("../backend/Router.zig");
 const NetherNet = @import("../net/NetherNet.zig");
 const Peer = @import("../net/Peer.zig");
+const RakNet = @import("../net/RakNet.zig");
 const Observer = @import("../protocol/Observer.zig");
 const Managed = @import("../session/Managed.zig");
 const Transfer = @import("../transfer/Transfer.zig");
@@ -73,7 +74,7 @@ pub const Env = struct {
     max_transfers: u32,
     next_epoch: *Transfer.State.Epoch,
     events: Events,
-    timings: *Metrics.Timings,
+    timings: ?*Metrics.Timings = null,
 };
 
 env: *const Env,
@@ -104,7 +105,7 @@ misbehaved: bool = false,
 published: abi.PlayerState = .{},
 authentication: abi.AuthenticationState = .pending,
 network_rates: Network.Rates = .{},
-network_backend: ?*NetherNet.Connection = null,
+network_backend: usize = 0,
 // Can't free the link while it's still on the ready stack
 queued: std.atomic.Value(bool) = .init(false),
 queued_ns: if (@import("builtin").is_test) u64 else void = undefined,
@@ -126,15 +127,15 @@ end_error: ?anyerror = null,
 
 const max_name_len = 32;
 
-/// The link only owns `connection` once `watch` runs.
-pub fn create(env: *const Env, connection: *NetherNet.Connection, address: std.Io.net.IpAddress) !*Link {
+/// The link only owns `peer` once `watch` runs.
+pub fn create(env: *const Env, peer: Peer, address: std.Io.net.IpAddress) !*Link {
     const self = try env.gpa.create(Link);
     errdefer env.gpa.destroy(self);
-    const managed = if (env.managed) |shared| try Managed.create(env.gpa, shared, address, env.pending_packets, env.pending_bytes) else null;
+    const managed = if (env.managed) |shared| try Managed.create(env.gpa, shared, peer.security(), address, env.pending_packets, env.pending_bytes) else null;
     errdefer if (managed) |m| m.destroy();
     self.* = .{
         .env = env,
-        .session = .init(connection),
+        .session = peer,
         .address = address,
         .pending = .init(env.pending_packets, env.pending_bytes, env.budget),
         .observer = if (env.observer_pool) |pool| try Observer.init(pool, env.player_bytes_per_second) else null,
@@ -192,7 +193,7 @@ fn logEnd(self: *const Link) void {
     if (self.end_error) |err|
         log.info("{f} left {s} after {f}: {s} ({t})", .{ self.who(), backend, lasted, reason, err })
     else
-        log.info("{f} left {s} after {f}: {s}", .{ self.who(), backend, lasted, reason });
+        log.debug("{f} left {s} after {f}: {s}", .{ self.who(), backend, lasted, reason });
 }
 
 pub fn name(self: *const Link) []const u8 {
@@ -217,7 +218,7 @@ pub const Who = struct {
 fn logJoin(self: *Link) void {
     if (self.joined) return;
     self.joined = true;
-    log.info("{f} joined {s} from {f}", .{ self.who(), self.env.router.get(self.backend_id).name(), self.address });
+    log.debug("{f} joined {s} from {f}", .{ self.who(), self.env.router.get(self.backend_id).name(), self.address });
 }
 
 pub fn connect(self: *Link) !void {
@@ -233,8 +234,8 @@ pub fn connect(self: *Link) !void {
         self.occupied = id;
         self.dial_started_ns = clock.ns(self.env.io);
         const backend = self.env.router.get(id);
-        self.dial.start(self.env.io, self.env.hostname_dials, self.env.transport, id, backend, if (backend.transport == .nethernet) Scheduler.linkNotify(self) else Scheduler.localNotify(self)) catch |err| {
-            if (backend.transport != .nethernet) {
+        self.dial.start(self.env.io, self.env.hostname_dials, self.env.transport, id, backend, if (backend.transport.isIris()) Scheduler.localNotify(self) else Scheduler.linkNotify(self)) catch |err| {
+            if (backend.transport.isIris()) {
                 self.env.stats.bump(.backend_failures, 1);
                 self.env.router.dialFailed(self.env.io, id);
                 self.vacate();
@@ -273,9 +274,10 @@ pub fn forwardToBackend(self: *Link, message: NetherNet.Message) !void {
         // Mid-transfer the old backend can be gone already, and the player waits on the target
         if (self.backend == null and !self.dial.pending and !managed.moving and self.tried.count() != 0) return error.BackendClosed;
         managed.fromPlayer(self.ends(), payload) catch |err| {
+            if (err == error.UntranslatablePacket) return err;
             // A send can find the old backend gone before reading it does
             if (self.backend) |*backend| if (!backend.connected() and self.orphan(err)) return;
-            if (managed.identity == null and managed.player_phase == .login) self.authentication = if (err == error.OutOfMemory or err == error.ServerBusy) .unavailable else .rejected;
+            if (managed.identity == null and (managed.player_phase == .login or managed.player_phase == .handshake)) self.authentication = if (err == error.OutOfMemory or err == error.ServerBusy) .unavailable else .rejected;
             return err;
         };
         if (!self.announced) if (managed.identity) |identity| {
@@ -317,7 +319,10 @@ pub fn sendMessage(self: *Link, text: []const u8) !void {
     if (self.session == null) return error.NotInGame;
     const session = &self.session.?;
     if (!session.open() or !managed.inGame()) return error.NotInGame;
-    try managed.sendText(self.ends(), text);
+    managed.sendText(self.ends(), text) catch |err| {
+        if (err == error.UntranslatablePacket) return self.fail(err);
+        return err;
+    };
 }
 
 pub fn disconnect(self: *Link, reason: []const u8) abi.Status {
@@ -349,12 +354,15 @@ pub fn networkStats(self: *Link, target: abi.PacketTarget, out: *abi.NetworkStat
                 out.* = Network.snapshot(backend, now_ms);
                 return .ok;
             }
-            if (self.network_backend != backend.connection.nethernet) {
-                self.network_backend = backend.connection.nethernet;
+            if (self.network_backend != backend.token()) {
+                self.network_backend = backend.token();
                 self.network_rates = .{};
             }
             out.* = Network.snapshot(backend, now_ms);
-            self.network_rates.sample(.of(backend.connection.nethernet), out);
+            self.network_rates.sample(switch (backend.connection) {
+                .iris => unreachable,
+                inline else => |connection| .of(connection),
+            }, out);
         },
         else => return .invalid_argument,
     }
@@ -587,7 +595,7 @@ fn pumpBackend(self: *Link) void {
     if (self.backlogged_since_ms != null and !self.playerBacklogged()) self.backlogged_since_ms = null;
     var drained = false;
     var paused = false;
-    for (0..max_messages_per_turn) |_| {
+    for (0..max_messages_per_turn) |i| {
         if (self.stalled()) {
             paused = true;
             break;
@@ -602,6 +610,8 @@ fn pumpBackend(self: *Link) void {
             drained = true;
             break;
         };
+        // Flush input before the first backend frame can start expensive encoding.
+        if (i == 0) if (self.env.scheduler.iris) |iris| iris.flush();
         self.onBackendMessage(message);
         if (self.backend_error != null) break;
     }
@@ -618,6 +628,77 @@ fn pumpBackend(self: *Link) void {
         return self.env.stats.bump(.hold_pauses, 1);
     }
     if (!drained) self.env.scheduler.schedule(self);
+}
+
+test "Iris flushes player input before processing the first backend frame" {
+    const Iris = @import("../net/Iris.zig");
+    if (!Iris.supported) return error.SkipZigTest;
+    const t = std.testing;
+    const loop = try @import("iris").Loop.init(t.allocator, .{ .max_connections = 2 });
+    defer loop.deinit();
+    const listener = try loop.listen(.{ .endpoint = .{ .tcp = .{ .ip4 = .loopback(0) } }, .security = .insecure_plaintext });
+    const conn = try loop.connect(.{ .endpoint = .{ .tcp = loop.listenerAddress(listener).? }, .security = .insecure_plaintext });
+    var opened: usize = 0;
+    var client: @import("iris").Conn = undefined;
+    for (0..100) |_| {
+        loop.poll(10);
+        while (loop.next()) |event| switch (event) {
+            .opened => |peer| {
+                if (peer.listener != null) client = peer.conn;
+                opened += 1;
+            },
+            .closed => return error.ConnectionClosed,
+            else => {},
+        };
+        if (opened == 2) break;
+    }
+    try t.expectEqual(2, opened);
+    var iris: Iris = .{ .loop = loop, .gpa = t.allocator, .io = t.io, .budget = undefined, .key = undefined, .backends = &.{}, .timeout = 0 };
+    var backend: Iris.Channel = .{
+        .owner = &iris,
+        .handle = conn,
+        .backend = undefined,
+        .notify = undefined,
+        .deadline = 0,
+        .storage = .init(t.allocator),
+        .rx = .init(64, 3 << 20, null),
+        .tx = .init(64, 3 << 20, null),
+    };
+    var player = backend;
+    player.handle = client;
+    defer backend.storage.deinit();
+    defer player.storage.deinit();
+    defer backend.tx.deinit(t.allocator);
+    defer player.tx.deinit(t.allocator);
+    try player.rx.push(player.storage.allocator(), "move");
+    try backend.rx.push(backend.storage.allocator(), "reply");
+    var scheduler: Scheduler = .{ .io = t.io, .iris = &iris };
+    var stats: Stats = .{};
+    var env: Env = undefined;
+    env.io = t.io;
+    env.scheduler = &scheduler;
+    env.stats = &stats;
+    env.events.plugins = null;
+    var link: Link = .{
+        .env = &env,
+        .session = .{ .connection = .{ .iris = &player } },
+        .backend = .{ .connection = .{ .iris = &backend } },
+        .address = .{ .ip4 = .loopback(0) },
+        .pending = .init(0, 0, null),
+        .observer = .{ .watching = false, .tap = undefined, .inbound = undefined },
+        .created_ms = 0,
+        .stage_since_ms = 0,
+        .pending_login = false,
+    };
+    try link.service();
+    try t.expectEqual(1, stats.messages_to_player);
+    try t.expectEqual(0, loop.queued(conn).?);
+    try t.expect(iris.dirty);
+    try t.expect(loop.queued(client).? > 0);
+    iris.flush();
+    try t.expect(!iris.dirty);
+    try t.expectEqual(0, loop.queued(client).?);
+    try t.expect(!scheduler.hasReady());
 }
 
 // A backend's Transfer to another backend waits for any transfer underway and for the player to be in game. A kick
@@ -651,14 +732,8 @@ fn discard(self: *Link, peer: *Peer) void {
 fn pause(self: *Link) void {
     if (self.backlogged_since_ms != null) return;
     self.backlogged_since_ms = clock.ms(self.env.io);
-    self.backlog_outstanding = outstanding(&self.session.?);
+    self.backlog_outstanding = self.session.?.outstanding();
     self.env.stats.bump(.backlog_pauses, 1);
-}
-
-// SCTP takes whole messages from the send queue, so on a slow link only the unacknowledged count shows each ack
-fn outstanding(session: *Peer) usize {
-    if (@hasDecl(NetherNet.Connection, "outstandingAmount")) return session.connection.nethernet.outstandingAmount();
-    return session.buffered() +| session.connection.nethernet.unackedAmount();
 }
 
 fn stalled(self: *Link) bool {
@@ -696,7 +771,7 @@ pub fn checkDeadlines(self: *Link, now_ms: u64) void {
     if (self.backlogged_since_ms) |since| {
         // The backend can be gone by now, and then nothing else clears a stamp the player has since caught up on
         if (now_ms -| since >= deadlines.slow_player_ms and self.playerBacklogged()) {
-            const left = outstanding(session);
+            const left = session.outstanding();
             const delivered = self.backlog_outstanding -| left;
             // Before play nothing goes stale while the player waits and each stage has its own deadline, so a slow
             // link that keeps delivering only has to beat that, not keep up
@@ -705,7 +780,7 @@ pub fn checkDeadlines(self: *Link, now_ms: u64) void {
                 self.backlog_outstanding = left;
             } else {
                 self.env.stats.bump(.slow_players, 1);
-                log.info("{f} didn't drain {d} queued bytes to half in {f}: {d} delivered meanwhile, {d} unacknowledged", .{ self.who(), session.buffered(), Log.elapsed(now_ms -| since), delivered, session.connection.nethernet.unackedAmount() });
+                log.info("{f} didn't drain {d} queued bytes to half in {f}: {d} delivered meanwhile, {d} unacknowledged", .{ self.who(), session.buffered(), Log.elapsed(now_ms -| since), delivered, session.unacked() });
                 self.ending("connection too slow to keep up", null);
                 _ = self.disconnect("Connection too slow");
                 return;
@@ -802,13 +877,18 @@ fn observe(self: *Link, observer: *Observer, direction: bedwire.TapDirection, pa
 }
 
 fn adopt(self: *Link, result: Dial.Result) void {
-    const took = Log.elapsed(Metrics.sinceUs(self.env.io, self.dial_started_ns) / std.time.us_per_ms);
+    const dial_us = Metrics.sinceUs(self.env.io, self.dial_started_ns);
+    const took = Log.elapsed(dial_us / std.time.us_per_ms);
     const backend = self.env.router.get(self.backend_id);
     const connection = result catch |err| {
         self.env.stats.bump(.backend_failures, 1);
         if (err == error.Canceled) return self.closeSession();
         const warn = if (self.env.router.health) |health| health.warnDial(self.backend_id, clock.ms(self.env.io)) else true;
-        const reason = if (backend.transport == .nethernet) NetherNet.describe(err) else @tagName(backend.transport);
+        const reason = switch (backend.transport) {
+            .nethernet => NetherNet.describe(err),
+            .raknet => RakNet.describe(err),
+            else => @tagName(backend.transport),
+        };
         if (warn)
             backend_log.warn("Can't reach {f}: {s} ({t}, {f})", .{ backend.*, reason, err, took })
         else
@@ -827,7 +907,7 @@ fn adopt(self: *Link, result: Dial.Result) void {
     self.backend.?.watch(Scheduler.linkNotify(self));
     self.network_rates = .{};
     self.env.stats.bump(.backends_connected, 1);
-    self.env.timings.dial.record(Metrics.sinceUs(self.env.io, self.dial_started_ns));
+    if (self.env.timings) |timings| timings.dial.record(dial_us);
     if (self.session == null) return self.dropBackend();
     if (self.managed) |managed| return managed.backendConnected(self.ends()) catch |err| self.fail(err);
     self.flushPending() catch |err| self.fail(err);
@@ -893,25 +973,28 @@ fn endTransfer(self: *Link, event: ?Transfer.State.Event) void {
     if (self.managed) |managed| managed.moving = false;
     self.env.transfers.* -= 1;
     if (event) |cause| transfer.end(self.env.io, self.env.stats, cause);
-    if (transfer.outcome == .committed) self.env.timings.transfer.record(Metrics.sinceUs(self.env.io, self.transfer_started_ns));
+    const elapsed_us = Metrics.sinceUs(self.env.io, self.transfer_started_ns);
+    if (self.env.timings) |timings| {
+        if (transfer.outcome == .committed) timings.transfer.record(elapsed_us);
+    }
     if (transfer.state.phase.committed()) {
         self.vacate();
         self.occupied = transfer.target;
         self.backend_id = transfer.target;
         self.network_rates = .{};
     } else self.env.router.release(transfer.target);
-    self.logTransfer(transfer, source, event);
+    self.logTransfer(transfer, source, event, elapsed_us);
     self.publishState();
     self.env.events.transferEnded(self.player, source.index(), transfer.target.index(), failure(transfer));
     transfer.destroy(self.env.gpa, self.env.io);
 }
 
-fn logTransfer(self: *const Link, transfer: *const Transfer, source: Backend.Id, event: ?Transfer.State.Event) void {
+fn logTransfer(self: *const Link, transfer: *const Transfer, source: Backend.Id, event: ?Transfer.State.Event, elapsed_us: u64) void {
     const from = self.env.router.get(source).name();
     const to = self.env.router.get(transfer.target).name();
-    const took = Log.elapsed(Metrics.sinceUs(self.env.io, self.transfer_started_ns) / std.time.us_per_ms);
+    const took = Log.elapsed(elapsed_us / std.time.us_per_ms);
     const why: []const u8 = switch (failure(transfer)) {
-        .none => return transfer_log.info("{f} moved {s} -> {s} in {f}", .{ self.who(), from, to, took }),
+        .none => return transfer_log.debug("{f} moved {s} -> {s} in {f}", .{ self.who(), from, to, took }),
         .incompatible_content => "the target's resource packs don't match",
         .failed_after_commit => "the target failed after the switch",
         .timed_out => "timed out",

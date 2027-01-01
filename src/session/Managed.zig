@@ -20,6 +20,7 @@ const Handoff = @import("../transfer/Handoff.zig");
 const Plugins = @import("../plugin/Plugins.zig");
 const Packets = Plugins.Packets;
 const abi = @import("../plugin/abi.zig");
+const Work = @import("../plugin/Work.zig");
 const trace = @import("../trace.zig");
 const clock = @import("../clock.zig");
 
@@ -48,8 +49,19 @@ pub const directions: bedwire.Directions = blk: {
     break :blk table;
 };
 
+// The Mojang key that signed chains before the current one, which clients of that time may still present
+const previous_mojang_root = "MHYwEAYHKoZIzj0CAQYFK4EEACIDYgAE8ELkixyLcwlZryUQcu1TvPOmI2B7vX83ndnWRUaXm74wFfa5f/lwQNTfrLVHa2PmenpGI6JhIMUJaWZrjmMj90NoKNFSNBuKdm8rYiXsfaz3K36x/1U26HpG0ZxK/V1V";
+
 // NetherNet frames have no 0xfe header, and DTLS stands in for Minecraft's own encryption
 pub const session_policy: bedwire.SessionPolicy = .{ .encryption = .disabled, .batch_header = false, .directions = &directions };
+
+pub fn sessionPolicy(security: Peer.Security) bedwire.SessionPolicy {
+    return switch (security) {
+        .transport => session_policy,
+        .bedrock => .{ .encryption = .required, .batch_header = true, .directions = &directions },
+        .none => .{ .encryption = .disabled, .batch_header = true, .directions = &directions },
+    };
+}
 
 pub const limits: bedwire.Limits = .{
     .max_frame_bytes = 2 * 1024 * 1024,
@@ -70,6 +82,8 @@ pub const Shared = struct {
     batch: [][]const u8,
     scratch: []u8 = &.{},
     translated: std.heap.ArenaAllocator,
+    adapted: [2]Adapted,
+    window: []u8 = &.{},
     hooks: ?Hooks = null,
     transfers: bool = true,
     budget: ?*Budget = null,
@@ -78,25 +92,118 @@ pub const Shared = struct {
     player_packets_per_second: u32 = 0,
     backends: []const Backend = &.{},
     external_transfers: bool = false,
+    // The key a bare certificate chain must start from, when it isn't one of Mojang's
+    chain_root: ?Ecdsa.PublicKey = null,
     sctp_recovery_profile: protocol.packets.network_settings.SctpRecoveryProfile = .default,
 
     pub fn init(gpa: std.mem.Allocator, key: Ecdsa.KeyPair, keys: *Keys) !Shared {
         // libdeflate's level 1 is about twice as fast as its level 3 with the same output on game traffic
         var pool: bedwire.BufferPool = try .init(gpa, limits, .{ .rx_slots = 1, .tx_slots = 1, .deflate_level = 1 });
         errdefer pool.deinit();
-        return .{ .pool = pool, .key = key, .keys = keys, .batch = try gpa.alloc([]const u8, limits.max_packets_per_batch), .translated = .init(gpa) };
+        return .{ .pool = pool, .key = key, .keys = keys, .batch = try gpa.alloc([]const u8, limits.max_packets_per_batch), .translated = .init(gpa), .adapted = @splat(.{ .arena = .init(gpa) }) };
     }
 
     pub fn deinit(self: *Shared, gpa: std.mem.Allocator) void {
         self.translated.deinit();
+        for (&self.adapted) |*side| side.deinit(gpa);
+        gpa.free(self.window);
         gpa.free(self.scratch);
         gpa.free(self.batch);
         self.pool.deinit();
     }
 };
 
+/// What one pass through a protocol adapter produced, indexed by the direction it translated.
+pub const Adapted = struct {
+    arena: std.heap.ArenaAllocator,
+    // The translated packets, and those the adapter sent back the way the input came
+    forward: std.ArrayList([]const u8) = .empty,
+    back: std.ArrayList([]const u8) = .empty,
+    bytes: usize = 0,
+    failed: bool = false,
+
+    // What a batch may hold, twice over, since one chunk can become several packets
+    const max_bytes = 2 * limits.max_batch_bytes;
+    const max_packets = 2 * limits.max_packets_per_batch;
+
+    fn fits(self: *const Adapted, len: usize) bool {
+        return len <= max_bytes - self.bytes and self.forward.items.len + self.back.items.len < max_packets;
+    }
+
+    fn deinit(self: *Adapted, gpa: std.mem.Allocator) void {
+        self.forward.deinit(gpa);
+        self.back.deinit(gpa);
+        self.arena.deinit();
+    }
+
+    fn reset(self: *Adapted) void {
+        self.forward.clearRetainingCapacity();
+        self.back.clearRetainingCapacity();
+        self.bytes = 0;
+        self.failed = false;
+        _ = self.arena.reset(.{ .retain_with_limit = 256 * 1024 });
+    }
+};
+
+const Sink = struct {
+    gpa: std.mem.Allocator,
+    side: *Adapted,
+    direction: abi.Direction,
+    reserved: []u8 = &.{},
+
+    fn discard(self: *Sink) void {
+        self.side.arena.allocator().free(self.reserved);
+        self.reserved = &.{};
+    }
+
+    fn reserve(context: *anyopaque, capacity: usize) callconv(.c) ?[*]u8 {
+        const self: *Sink = @ptrCast(@alignCast(context));
+        const side = self.side;
+        self.discard();
+        if (capacity == 0 or capacity > limits.max_packet_bytes or !side.fits(capacity)) return null;
+        self.reserved = side.arena.allocator().alloc(u8, capacity) catch {
+            side.failed = true;
+            return null;
+        };
+        return self.reserved.ptr;
+    }
+
+    fn commit(context: *anyopaque, target: abi.PacketTarget, len: usize) callconv(.c) abi.Status {
+        const self: *Sink = @ptrCast(@alignCast(context));
+        const side = self.side;
+        if (len == 0 or len > self.reserved.len or @backingInt(target) > 1) return .invalid_argument;
+        const onward: abi.PacketTarget = if (self.direction == .from_player) .backend else .player;
+        const list = if (target == onward) &side.forward else &side.back;
+        list.append(self.gpa, self.reserved[0..len]) catch {
+            side.failed = true;
+            return .failed;
+        };
+        side.bytes += len;
+        if (len < self.reserved.len) _ = side.arena.allocator().resize(self.reserved, len);
+        self.reserved = &.{};
+        return .ok;
+    }
+};
+
+test "adapter reservations expire and only committed bytes occupy the arena" {
+    const gpa = std.testing.allocator;
+    var side: Adapted = .{ .arena = .init(gpa) };
+    defer side.deinit(gpa);
+    var sink: Sink = .{ .gpa = gpa, .side = &side, .direction = .from_player };
+    try std.testing.expect(Sink.reserve(&sink, 1024) != null);
+    try std.testing.expect(Sink.reserve(&sink, 0) == null);
+    try std.testing.expectEqual(abi.Status.invalid_argument, Sink.commit(&sink, .backend, 1));
+    for (0..64) |i| {
+        const room = Sink.reserve(&sink, 4096) orelse return error.NoSpaceLeft;
+        room[0] = @intCast(i);
+        try std.testing.expectEqual(abi.Status.ok, Sink.commit(&sink, .backend, 1));
+    }
+    try std.testing.expect(side.arena.queryCapacity() < 64 * 4096);
+    for (side.forward.items, 0..) |bytes, i| try std.testing.expectEqual(i, bytes[0]);
+}
+
 pub const Hooks = struct {
-    plugins: *const Plugins,
+    plugins: *Plugins,
     worker: u32,
 };
 
@@ -107,14 +214,19 @@ pub const Ends = struct {
     backend: ?*Peer,
 };
 
-pub const PlayerPhase = enum { settings, login, ready };
+pub const PlayerPhase = enum { settings, login, handshake, ready };
 
 gpa: std.mem.Allocator,
 shared: *Shared,
 player: bedwire.Session,
 upstream: Upstream,
 player_phase: PlayerPhase = .settings,
+// Set once a client of another protocol is recognised; everything to and from the player then goes through it
+adapter: ?*const abi.ProtocolAdapter = null,
+adapter_state: ?*anyopaque = null,
 identity: ?bedwire.Identity = null,
+// A verified Login whose sender still has to show it holds the key, which over RakNet only the handshake does
+unproven: ?bedwire.Identity = null,
 admission_pending: bool = false,
 client_data: ?[]u8 = null,
 // Signed into backend Logins, since backends only see the proxy's address
@@ -178,10 +290,10 @@ fn addressText(self: *const Managed) AddressText {
     return .{ .address = self.player_address };
 }
 
-pub fn create(gpa: std.mem.Allocator, shared: *Shared, player_address: std.Io.net.IpAddress, early_packets: u32, early_bytes: u32) !*Managed {
+pub fn create(gpa: std.mem.Allocator, shared: *Shared, security: Peer.Security, player_address: std.Io.net.IpAddress, early_packets: u32, early_bytes: u32) !*Managed {
     const self = try gpa.create(Managed);
     errdefer gpa.destroy(self);
-    var player: bedwire.Session = try .init(.server, .{ .pool = &shared.pool, .policy = session_policy, .protocol_version = protocol.protocol_version });
+    var player: bedwire.Session = try .init(.server, .{ .pool = &shared.pool, .policy = sessionPolicy(security), .protocol_version = protocol.protocol_version });
     errdefer player.deinit();
     self.* = .{
         .gpa = gpa,
@@ -197,9 +309,16 @@ pub fn create(gpa: std.mem.Allocator, shared: *Shared, player_address: std.Io.ne
 }
 
 pub fn destroy(self: *Managed) void {
+    if (self.adapter) |adapter| if (adapter.close) |close| {
+        const hooks = self.shared.hooks.?;
+        const scope: Work.Scope = .enter(hooks.worker, hooks.plugins);
+        defer scope.leave();
+        close(adapter.user, self.adapter_state);
+    };
     self.player.deinit();
     self.upstream.deinit();
     if (self.identity) |*identity| identity.deinit();
+    if (self.unproven) |*identity| identity.deinit();
     if (self.client_data) |json| self.gpa.free(json);
     self.client_state.deinit(self.gpa);
     self.gameplay.deinit(self.gpa);
@@ -250,7 +369,7 @@ pub fn swapUpstream(self: *Managed, next: Upstream) Upstream {
 }
 
 pub fn deliver(self: *Managed, ends: Ends, packets: []const []const u8) !usize {
-    var batch = self.newBatch(ends, true);
+    var batch = self.newBatch(ends, true, null);
     errdefer batch.discard();
     var arena: std.heap.ArenaAllocator = .init(self.gpa);
     defer arena.deinit();
@@ -288,10 +407,10 @@ fn idSwap(self: *const Managed) ?self_id.Swap {
     return if (self.transferred and ids.active()) ids else null;
 }
 
-fn newBatch(self: *Managed, ends: Ends, to_player: bool) Batch {
+fn newBatch(self: *Managed, ends: Ends, to_player: bool, now_ms: ?u64) Batch {
     var batch: Batch = .{ .managed = self, .ends = ends, .to_player = to_player };
     const hooks = self.shared.hooks orelse return batch;
-    if (hooks.plugins.tracking.player) self.gameplay.now_ms = clock.ms(ends.io);
+    if (hooks.plugins.tracking.player) self.gameplay.now_ms = now_ms orelse clock.ms(ends.io);
     if (hooks.plugins.packetTable(if (to_player) .from_backend else .from_player)) |table| {
         if (self.player.state != .in_game or table.in_game) batch.table = table;
     }
@@ -319,6 +438,8 @@ const Batch = struct {
             defer span.end();
             packet = try swap.apply(shared.translated.allocator(), kind, packet, protocolLimits()) orelse packet;
         };
+        // Only this call can borrow the validator's decode. A replacement or ID rewrite changes its input.
+        var validated: ?protocol.BorrowedEnvelope = null;
         if (self.table) |table| {
             const in_game = self.managed.player.state == .in_game;
             if (table.wants(id, in_game)) {
@@ -332,15 +453,19 @@ const Batch = struct {
                     .in_game = in_game,
                     .slow_ns = hooks.plugins.options.slow_callback_ns,
                 };
-                switch (Packets.run(table, call, id, packet, shared.scratch, Checker{ .managed = self.managed, .to_player = self.to_player })) {
+                const checker: Checker = .{ .managed = self.managed, .to_player = self.to_player, .validated = &validated };
+                switch (Packets.run(table, call, id, packet, shared.scratch, checker)) {
                     .pass => {},
                     .cancel => return null,
-                    .replace => |replacement| packet = try shared.translated.allocator().dupe(u8, replacement),
+                    .replace => |replacement| {
+                        packet = try shared.translated.allocator().dupe(u8, replacement);
+                        validated = null;
+                    },
                 }
             }
         }
         if (!self.to_player and kind == .command_request) if (shared.hooks) |hooks| if (hooks.plugins.hasCommands()) command: {
-            const envelope = try decode(packet);
+            const envelope = validated orelse try decode(packet);
             // A split-screen guest shares the host's handle and XUID, so its commands go to the backend
             if (envelope.header.sender_subclient != 0) break :command;
             const request = try typed(envelope, .command_request);
@@ -348,15 +473,24 @@ const Batch = struct {
                 .not_plugin => {},
                 .ran => return null,
                 .denied => {
-                    self.managed.sendText(self.ends, "You don't have permission to use this command.") catch {};
+                    self.managed.sendText(self.ends, "You don't have permission to use this command.") catch |err| {
+                        if (err == error.UntranslatablePacket) return err;
+                    };
                     return null;
                 },
             }
         };
         if (self.to_player) {
-            try self.managed.sentToPlayer(kind, packet);
-        } else if (ids) |swap| {
-            packet = try swap.apply(shared.translated.allocator(), kind, packet, protocolLimits()) orelse packet;
+            try self.managed.sentToPlayer(kind, packet, validated);
+        } else {
+            if (ids) |swap| if (try swap.apply(shared.translated.allocator(), kind, packet, protocolLimits())) |translated| {
+                packet = translated;
+                validated = null;
+            };
+            if (Gameplay.fromPlayer(kind) and self.managed.tracking().player) {
+                if (validated == null) validated = decode(packet) catch null;
+                if (validated) |decoded| self.managed.gameplay.reported(decoded);
+            }
         }
         shared.batch[self.count] = packet;
         self.count += 1;
@@ -366,9 +500,11 @@ const Batch = struct {
 
     /// Ends a batch that came from one frame of `total` packets. If every one of them was queued as it
     /// arrived, the frame goes out as it came in, which skips encoding and compressing it again.
+    /// Not from an encrypted leg: reading the packets decrypted the frame, and its cipher only runs forwards.
     fn finish(self: *Batch, frame: []const u8, total: usize, intact: bool) !void {
         const managed = self.managed;
-        if (intact and total != 0 and self.added == total and self.count == total) {
+        const encrypted = if (self.to_player) managed.upstream.session.encrypted() else managed.player.encrypted();
+        if (intact and !encrypted and total != 0 and self.added == total and self.count == total) {
             const stats = self.ends.stats;
             const reused = if (self.to_player)
                 managed.upstream.session.canRelayTo(&managed.player) and try relay(&managed.upstream.session, &managed.player, self.ends.player, stats, .bytes_to_player, frame)
@@ -404,6 +540,7 @@ const Batch = struct {
 const Checker = struct {
     managed: *Managed,
     to_player: bool,
+    validated: *?protocol.BorrowedEnvelope,
 
     pub fn permits(self: Checker, packet_type: abi.PacketType) bool {
         const id = Current.packetId(Packets.Decoded.kind(packet_type) orelse return false) orelse return false;
@@ -416,10 +553,9 @@ const Checker = struct {
     }
 
     pub fn valid(self: Checker, bytes: []const u8) bool {
-        const header = protocol.packet.decode(bytes, .{ .max_packet_bytes = limits.max_packet_bytes }) catch return false;
-        if (!admits(self.managed.player.state, if (self.to_player) .server else .client, header.header.packet_id)) return false;
-        if (Current.packetKind(header.header.packet_id) == null) return true;
-        _ = Current.decodeBorrowed(bytes, protocolLimits()) catch return false;
+        const packet = Managed.decode(bytes) catch return false;
+        if (!admits(self.managed.player.state, if (self.to_player) .server else .client, packet.header.packet_id)) return false;
+        self.validated.* = packet;
         return true;
     }
 };
@@ -449,7 +585,10 @@ pub fn inject(self: *Managed, ends: Ends, target: abi.PacketTarget, packet: []co
     switch (target) {
         .player => {
             try self.sendToPlayer(ends, &.{packet});
-            try self.sentToPlayer(kind, packet);
+            // Injections bypass newBatch, so a setback needs its own delivery time.
+            const tracked = self.tracking();
+            if (tracked.player and Gameplay.fromBackend(kind, tracked)) self.gameplay.now_ms = clock.ms(ends.io);
+            try self.sentToPlayer(kind, packet, null);
         },
         .backend => {
             try self.upstream.send(self.upstreamContext(ends, ends.backend orelse return error.BackendClosed), &.{packet});
@@ -474,11 +613,11 @@ fn tracking(self: *const Managed) Gameplay.Tracking {
 }
 
 // Proxy state follows what was delivered, after plugins had their say
-fn sentToPlayer(self: *Managed, kind: ?protocol.PacketKind, packet: []const u8) !void {
+fn sentToPlayer(self: *Managed, kind: ?protocol.PacketKind, packet: []const u8, validated: ?protocol.BorrowedEnvelope) !void {
     const client = ClientState.tracks(kind);
     const gameplay = Gameplay.fromBackend(kind, self.tracking());
     if (kind != .change_dimension and !client and !gameplay) return;
-    const decoded = decode(packet) catch |err| {
+    const decoded = validated orelse decode(packet) catch |err| {
         if (kind == .change_dimension) return err;
         if (client) self.client_state.untracked = true;
         return;
@@ -498,7 +637,6 @@ fn sentToPlayer(self: *Managed, kind: ?protocol.PacketKind, packet: []const u8) 
 }
 
 fn sentToBackend(self: *Managed, kind: ?protocol.PacketKind, packet: []const u8) !?bedwire.State {
-    if (Gameplay.fromPlayer(kind) and self.tracking().player) if (decode(packet)) |decoded| self.gameplay.reported(decoded) else |_| {};
     switch (kind orelse return null) {
         .request_chunk_radius => {
             const request = try typed(try decode(packet), .request_chunk_radius);
@@ -540,7 +678,8 @@ pub fn backendConnected(self: *Managed, ends: Ends) !void {
 
 // ClientState, the chunk radius, gameplay tracking and plugin commands have to see every batch
 fn relayable(self: *const Managed, direction: abi.Direction) bool {
-    if (self.shared.transfers or !self.inGame()) return false;
+    if (self.shared.transfers or !self.inGame() or self.adapter != null) return false;
+    if (direction == .from_player and self.shared.player_packets_per_second != 0) return false;
     // Backend Transfer packets are checked against [[backend]] unless any address is allowed
     if (direction == .from_backend and !self.shared.external_transfers) return false;
     const hooks = self.shared.hooks orelse return true;
@@ -590,20 +729,23 @@ fn relayed(stats: *Stats, payload: []const u8) void {
 
 pub fn fromPlayer(self: *Managed, ends: Ends, payload: []const u8) !void {
     if (self.relayable(.from_player)) if (ends.backend) |client| {
-        if (try relay(&self.player, &self.upstream.session, client, ends.stats, .bytes_to_backend, payload)) {
-            relayed(ends.stats, payload);
+        if (self.player.canRelayTo(&self.upstream.session)) {
             // Nothing was inflated here, so the limit counts what came off the wire
-            return self.charge(ends, payload.len);
-        }
+            try self.charge(ends, payload.len, clock.ms(ends.io));
+            if (try relay(&self.player, &self.upstream.session, client, ends.stats, .bytes_to_backend, payload)) return relayed(ends.stats, payload);
+        } else ends.stats.bump(.managed_relay_incompatible, 1);
     };
+    if (self.player_phase == .settings) try self.adopt(ends, payload);
     ends.stats.bump(.managed_decoded_batches, 1);
     ends.stats.bump(.managed_decoded_bytes, payload.len);
     const span = trace.zone(@src(), "bedwire ingest");
-    var packets = try self.player.ingest(payload);
+    // Peer.next lends the frame through this call. Queued packets are copied before it returns.
+    var packets = try self.player.ingestBorrowed(payload);
     span.end();
     defer packets.deinit();
-    try self.charge(ends, packets.reader.bytes.len);
-    if (self.player_phase == .ready) return self.relayFromPlayer(ends, &packets, payload);
+    const now_ms = clock.ms(ends.io);
+    try self.charge(ends, packets.reader.bytes.len, now_ms);
+    if (self.player_phase == .ready) return self.relayFromPlayer(ends, &packets, payload, now_ms);
 
     // Bedwire allows one packet per batch until the login is through
     const packet = packets.next() orelse return error.MalformedBatch;
@@ -611,16 +753,102 @@ pub fn fromPlayer(self: *Managed, ends: Ends, payload: []const u8) !void {
         .settings => try self.answerSettings(ends, packet),
         .login => {
             try self.authenticate(ends, packet);
-            try self.player.advance(.resource_packs);
-            self.player_phase = .ready;
-            if (!self.admission_pending and self.upstream.phase == .waiting_for_login) try self.loginUpstream(&self.upstream, self.upstreamContext(ends, ends.backend orelse return error.BackendClosed));
+            if (ends.player.security() == .bedrock) return self.startEncryption(ends);
+            try self.verified(ends);
+        },
+        .handshake => {
+            // Only the holder of the Login's key could have encrypted this
+            if (packet.kind != .client_to_server_handshake) return error.UnexpectedPacket;
+            try self.verified(ends);
         },
         .ready => unreachable,
     }
 }
 
-fn charge(self: *Managed, ends: Ends, bytes: usize) !void {
-    if (self.inbound.take(clock.ms(ends.io), bytes)) return;
+// A client that opens with Login speaks a protocol from before RequestNetworkSettings. If a plugin adapts it,
+// the session starts over with that protocol's framing, and the frame is then read as usual.
+fn adopt(self: *Managed, ends: Ends, payload: []const u8) !void {
+    const hooks = self.shared.hooks orelse return;
+    if (!hooks.plugins.hasLoginFirstAdapter() or !self.player.policy.batch_header) return;
+    const version = try self.openingLogin(payload) orelse return;
+    const adapter = hooks.plugins.adapter(version) orelse {
+        ends.stats.bump(.logins_rejected, 1);
+        log.info("Rejected a login from {f}: no plugin adapts protocol {d}", .{ self.addressText(), version });
+        return error.UnsupportedVersion;
+    };
+    var policy = sessionPolicy(ends.player.security());
+    // The adapter's protocol numbers its packets differently, so the native direction table says nothing about them
+    policy.directions = null;
+    if (adapter.flags.legacy_chain) policy.connection_request_format = .legacy_chain;
+    var player: bedwire.Session = try .init(.server, .{ .pool = &self.shared.pool, .policy = policy, .protocol_version = version, .features = .{
+        .uses_request_network_settings = false,
+        .compression_mode = .implicit,
+        .initial_algorithm = .deflate,
+        .supports_snappy = false,
+        .login_flow = if (adapter.flags.legacy_chain) .certificate_chain else .oidc,
+        .resource_pack_flow = .classic,
+        .resource_pack_response = if (adapter.flags.fixed_pack_response) .fixed else .current,
+        .cipher = if (adapter.flags.cfb8) .cfb8 else .ctr,
+    } });
+    errdefer player.deinit();
+    var state: ?*anyopaque = null;
+    if (adapter.open) |open| {
+        const scope: Work.Scope = .enter(hooks.worker, hooks.plugins);
+        defer scope.leave();
+        if (open(adapter.user, &.{ .protocol = version, .worker = hooks.worker }, &state) != .ok) return error.AdapterRefused;
+    }
+    self.player.deinit();
+    self.player = player;
+    self.adapter = adapter;
+    self.adapter_state = state;
+    hooks.plugins.handles.setProtocol(self.plugin_player, version);
+    self.player_phase = .login;
+    ends.stats.bump(.adapted_sessions, 1);
+}
+
+// The protocol a frame's Login names, if the frame is one raw DEFLATE batch that starts with a Login
+fn openingLogin(self: *Managed, payload: []const u8) !?u32 {
+    // The native opening is an uncompressed RequestNetworkSettings, whose length byte isn't a DEFLATE block header
+    if (payload.len < 3 or payload[0] != 0xfe or payload[1] & 0b110 == 0b110) return null;
+    const shared = self.shared;
+    if (shared.window.len == 0) shared.window = try self.gpa.alloc(u8, std.compress.flate.max_window_len);
+    var reader: std.Io.Reader = .fixed(payload[1..]);
+    var inflate: std.compress.flate.Decompress = .init(&reader, .raw, shared.window);
+    // The batch's length prefix, the Login header and the big-endian protocol number
+    var head: [16]u8 = undefined;
+    const len = inflate.reader.readSliceShort(&head) catch return null;
+    var at: usize = 0;
+    while (at < len and head[at] & 0x80 != 0) at += 1;
+    at += 1;
+    if (at + 5 > len or head[at] != Current.packetId(.login).?) return null;
+    return std.mem.readInt(u32, head[at + 1 ..][0..4], .big);
+}
+
+fn startEncryption(self: *Managed, ends: Ends) !void {
+    var salt: [16]u8 = undefined;
+    ends.io.random(&salt);
+    const token = try bedwire.auth.login.serverHandshake(self.gpa, self.shared.key, salt, limits);
+    defer self.gpa.free(token);
+    const buffer = try self.gpa.alloc(u8, token.len + 16);
+    defer self.gpa.free(buffer);
+    try self.sendToPlayer(ends, &.{try encodeTyped(buffer, .{ .server_to_client_handshake = .{ .handshake_web_token = token } })});
+    try self.player.installServerCrypto(self.shared.key.secret_key, salt);
+    self.player_phase = .handshake;
+}
+
+fn verified(self: *Managed, ends: Ends) !void {
+    try self.player.advance(.resource_packs);
+    const identity = self.unproven.?;
+    self.unproven = null;
+    self.identity = identity;
+    self.player_phase = .ready;
+    ends.stats.bump(.logins_verified, 1);
+    log.debug("Verified {s}", .{identity.display_name});
+    if (!self.admission_pending and self.upstream.phase == .waiting_for_login) try self.loginUpstream(&self.upstream, self.upstreamContext(ends, ends.backend orelse return error.BackendClosed));
+}
+
+fn charge(self: *Managed, ends: Ends, bytes: usize, now_ms: u64) !void {
+    if (self.inbound.take(now_ms, bytes)) return;
     ends.stats.bump(.player_floods, 1);
     return error.Flooding;
 }
@@ -629,27 +857,32 @@ pub fn fromBackend(self: *Managed, ends: Ends, payload: []const u8) !void {
     // Bedwire refuses anything after a Disconnect, and the backend that sent it is on its way out
     if (self.held_kick != null) return;
     if (self.relayable(.from_backend)) {
-        if (try relay(&self.upstream.session, &self.player, ends.player, ends.stats, .bytes_to_player, payload)) return relayed(ends.stats, payload);
+        if (try relay(&self.upstream.session, &self.player, ends.player, ends.stats, .bytes_to_player, payload)) {
+            // A virtual screen may have opened without ClientState seeing it.
+            self.client_state.untracked = true;
+            return relayed(ends.stats, payload);
+        }
     }
     ends.stats.bump(.managed_decoded_batches, 1);
     ends.stats.bump(.managed_decoded_bytes, payload.len);
     const span = trace.zone(@src(), "bedwire ingest");
-    var packets = try self.upstream.session.ingest(payload);
+    var packets = try self.upstream.session.ingestBorrowed(payload);
     span.end();
     defer packets.deinit();
     if (self.upstream.phase == .ready) return self.relayFromBackend(ends, &packets, payload);
 
     const packet = packets.next() orelse return error.MalformedBatch;
     const ctx = self.upstreamContext(ends, ends.backend orelse return error.BackendClosed);
-    const progress = self.upstream.receive(packet) catch |err| {
+    const progress = self.upstream.receive(ctx, packet) catch |err| {
         if (err == error.BackendRefused and self.player_phase == .ready) self.sendToPlayer(ends, &.{packet.bytes}) catch {};
         return err;
     };
     switch (progress) {
         .wants_login => if (!self.admission_pending and self.player_phase == .ready) try self.loginUpstream(&self.upstream, ctx),
+        .encrypted => {},
         .logged_in => {
             defer self.early.clear(self.gpa);
-            var batch = self.newBatch(ends, false);
+            var batch = self.newBatch(ends, false, null);
             errdefer batch.discard();
             var next_state: ?bedwire.State = null;
             for (self.early.items()) |bytes| {
@@ -694,7 +927,11 @@ fn authenticate(self: *Managed, ends: Ends, packet: bedwire.Packet) !void {
     };
     const keys = self.shared.keys.acquire();
     defer self.shared.keys.release(keys);
-    const policy: bedwire.TrustPolicy = .{ .oidc = .{ .now = std.Io.Clock.real.now(ends.io).toSeconds(), .keys = &keys.login } };
+    const now = std.Io.Clock.real.now(ends.io).toSeconds();
+    const policy: bedwire.TrustPolicy = if (self.player.features().login_flow == .certificate_chain)
+        .{ .certificate_chain = .{ .now = now, .root = self.shared.chain_root, .previous_root = if (self.shared.chain_root == null) bedwire.crypto.spki.fromBase64(previous_mojang_root) catch unreachable else null } }
+    else
+        .{ .oidc = .{ .now = now, .keys = &keys.login } };
     var identity = self.player.authenticateLoginPacket(self.gpa, packet, policy) catch |err| {
         if (err == error.UnknownKey) self.shared.keys.markStale();
         if (err == error.OutOfMemory) ends.stats.bump(.auth_unavailable, 1) else ends.stats.bump(.logins_rejected, 1);
@@ -705,61 +942,117 @@ fn authenticate(self: *Managed, ends: Ends, packet: bedwire.Packet) !void {
     const client_data = try clientData(self.gpa, try typed(try decode(packet.bytes), .login));
     errdefer self.gpa.free(client_data);
     // Without Minecraft encryption a captured Login could be replayed, unless it has to match the key the connection proved
-    const proven = ends.player.identityKey() orelse return error.Unauthenticated;
-    if (!std.mem.eql(u8, &proven.toUncompressedSec1(), &identity.public_key.toUncompressedSec1())) {
-        ends.stats.bump(.logins_rejected, 1);
-        log.info("Rejected {s} from {f}: their login is signed with a key the connection never proved, likely a replay", .{ identity.display_name, self.addressText() });
-        return error.Unauthenticated;
+    if (ends.player.security() != .bedrock) {
+        const proven = ends.player.identityKey() orelse return error.Unauthenticated;
+        if (!std.mem.eql(u8, &proven.toUncompressedSec1(), &identity.public_key.toUncompressedSec1())) {
+            ends.stats.bump(.logins_rejected, 1);
+            log.info("Rejected {s} from {f}: their login is signed with a key the connection never proved, likely a replay", .{ identity.display_name, self.addressText() });
+            return error.Unauthenticated;
+        }
     }
 
-    ends.stats.bump(.logins_verified, 1);
-    log.debug("Verified {s}", .{identity.display_name});
-    self.identity = identity;
+    self.unproven = identity;
     self.client_data = client_data;
 }
 
-fn relayFromPlayer(self: *Managed, ends: Ends, packets: *bedwire.Packets, frame: []const u8) !void {
-    var next_state: ?bedwire.State = null;
-    var batch = self.newBatch(ends, false);
-    errdefer batch.discard();
-    var total: usize = 0;
-    var intact = true;
+fn relayFromPlayer(self: *Managed, ends: Ends, packets: *bedwire.Packets, frame: []const u8, now: u64) !void {
+    var pass: FromPlayer = .{ .batch = self.newBatch(ends, false, now) };
+    errdefer pass.batch.discard();
+    const side = &self.shared.adapted[@backingInt(abi.Direction.from_player)];
+    defer if (self.adapter != null) side.reset();
     while (packets.next()) |packet| {
-        total += 1;
-        const kind = Current.packetKind(packet.id);
-        // Screen acks always name a loading screen, ours or the backend's, so they're checked even
-        // when nothing is owed: a late answer to one of our steps must never reach the target.
-        const acked: ?Handoff.Ack = if (kind == .server_bound_loading_screen or (kind == .player_action and (self.syncing or self.unacked() != 0)))
-            Handoff.isAck(try decode(packet.bytes))
-        else
-            null;
-        if (acked) |ack| {
-            const consumed = self.consumeAck(ack);
-            if (self.syncing) log.debug("Dimension ack {s} {s}", .{ @tagName(ack), if (consumed) "consumed" else "forwarded" });
-            if (consumed) continue;
-        } else if (kind == .virtual_container_close and try self.closedElsewhere(ends, packet.bytes)) {
-            continue;
-        } else if (self.syncing and Handoff.staleDuringSync(kind)) continue;
-        if (self.upstream.phase != .ready) {
-            try self.early.push(self.gpa, packet.bytes);
+        if (!self.inbound_packets.take(now, 1)) {
+            ends.stats.bump(.packet_floods, 1);
+            return error.Flooding;
+        }
+        if (self.adapter == null) {
+            try self.fromPlayerPacket(ends, &pass, packet.id, packet.bytes);
             continue;
         }
-        const sent = try batch.add(packet.id, packet.bytes) orelse continue;
-        if (sent.ptr != packet.bytes.ptr) intact = false;
-        if (try self.sentToBackend(kind, sent)) |state| next_state = state;
+        pass.intact = false;
+        const first = side.forward.items.len;
+        try self.translate(ends, .from_player, packet.id, packet.bytes);
+        for (first..side.forward.items.len) |index| {
+            const native = side.forward.items[index];
+            const id = Packets.packetId(native) orelse return error.MalformedBatch;
+            if (!admits(self.player.state, .client, id)) return error.UntranslatablePacket;
+            try self.fromPlayerPacket(ends, &pass, id, native);
+        }
     }
-    // Tiny packets cost hooks and tracking each, yet barely count as bytes
-    if (!self.inbound_packets.take(clock.ms(ends.io), total)) {
-        ends.stats.bump(.packet_floods, 1);
-        return error.Flooding;
-    }
-    try batch.finish(frame, total, intact);
-    if (next_state) |state| try self.advance(state);
-    if (next_state == .in_game and !self.commands_sent) if (self.pluginCommands()) |plugins| {
+    try pass.batch.finish(frame, pass.total, pass.intact);
+    if (side.back.items.len != 0) try send(&self.player, ends.player, ends.stats, .bytes_to_player, side.back.items);
+    if (pass.next_state) |state| try self.advance(state);
+    if (pass.next_state == .in_game and !self.commands_sent) if (self.pluginCommands()) |plugins| {
         var arena: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena.deinit();
         if (self.advertise(arena.allocator(), plugins, null)) |packet| try self.sendToPlayer(ends, &.{packet});
     };
+}
+
+const FromPlayer = struct {
+    batch: Batch,
+    next_state: ?bedwire.State = null,
+    total: usize = 0,
+    intact: bool = true,
+};
+
+fn fromPlayerPacket(self: *Managed, ends: Ends, pass: *FromPlayer, id: u10, bytes: []const u8) !void {
+    pass.total += 1;
+    const kind = Current.packetKind(id);
+    // Screen acks always name a loading screen, ours or the backend's, so they're checked even
+    // when nothing is owed: a late answer to one of our steps must never reach the target.
+    const acked: ?Handoff.Ack = if (kind == .server_bound_loading_screen or (kind == .player_action and (self.syncing or self.unacked() != 0)))
+        Handoff.isAck(try decode(bytes))
+    else
+        null;
+    if (acked) |ack| {
+        const consumed = self.consumeAck(ack);
+        if (self.syncing) log.debug("Dimension ack {s} {s}", .{ @tagName(ack), if (consumed) "consumed" else "forwarded" });
+        if (consumed) return;
+    } else if (kind == .virtual_container_close and try self.closedElsewhere(ends, bytes)) {
+        return;
+    } else if (self.syncing and Handoff.staleDuringSync(kind)) return;
+    if (self.upstream.phase != .ready) return self.early.push(self.gpa, bytes);
+    const sent = try pass.batch.add(id, bytes) orelse return;
+    if (sent.ptr != bytes.ptr) pass.intact = false;
+    if (try self.sentToBackend(kind, sent)) |state| pass.next_state = state;
+}
+
+/// Runs one packet through the session's adapter and queues what comes out in `shared.adapted`.
+fn translate(self: *Managed, ends: Ends, direction: abi.Direction, id: u10, bytes: []const u8) !void {
+    const adapter = self.adapter.?;
+    const hooks = self.shared.hooks.?;
+    const side = &self.shared.adapted[@backingInt(direction)];
+    var sink: Sink = .{ .gpa = self.gpa, .side = side, .direction = direction };
+    defer sink.discard();
+    const result = result: {
+        const span = trace.zone(@src(), "protocol adapter");
+        defer span.end();
+        const scope: Work.Scope = .enter(hooks.worker, hooks.plugins);
+        defer scope.leave();
+        break :result adapter.translate.?(adapter.user, &.{
+            .direction = direction,
+            .worker = hooks.worker,
+            .id = id,
+            .player = self.plugin_player,
+            .state = self.adapter_state,
+            .bytes = .of(bytes),
+            .sink = &.{ .context = &sink, .reserve = Sink.reserve, .commit = Sink.commit },
+        });
+    };
+    if (side.failed) return error.OutOfMemory;
+    switch (result) {
+        .pass => {
+            if (!side.fits(bytes.len)) return error.LimitExceeded;
+            try side.forward.append(self.gpa, bytes);
+            side.bytes += bytes.len;
+        },
+        .handled => {},
+        else => {
+            ends.stats.bump(.adapter_failures, 1);
+            return error.UntranslatablePacket;
+        },
+    }
 }
 
 // A close for a screen of a backend the player left never reaches the current one. The proxy confirms
@@ -856,8 +1149,9 @@ fn takeHandoffAck(self: *Managed) bool {
         self.stale_acks -= 1;
         return true;
     }
-    // No pending id means the next step's change isn't out yet: nothing this ack could answer.
-    if (self.handoff_acks == 0 or self.handoff_pending_id == null) return false;
+    if (self.handoff_acks == 0) return self.unacked() == 0;
+    // No pending id means the next step's change isn't out yet: drop the duplicate ack rather than skip ahead.
+    if (self.handoff_pending_id == null) return true;
     self.handoff_acks -= 1;
     self.dimension_acks += 1;
     self.handoff_pending_id = null;
@@ -900,7 +1194,7 @@ pub fn nextLoadingId(self: *Managed) u32 {
 fn relayFromBackend(self: *Managed, ends: Ends, packets: *bedwire.Packets, frame: []const u8) !void {
     var start_game = false;
     var kicked = false;
-    var batch = self.newBatch(ends, true);
+    var batch = self.newBatch(ends, true, null);
     errdefer batch.discard();
     var arena: std.heap.ArenaAllocator = .init(self.gpa);
     defer arena.deinit();
@@ -1046,18 +1340,33 @@ fn advance(self: *Managed, state: bedwire.State) !void {
 }
 
 fn sendToPlayer(self: *Managed, ends: Ends, packets: []const []const u8) !void {
-    try send(&self.player, ends.player, ends.stats, .bytes_to_player, packets);
+    if (self.adapter == null) return send(&self.player, ends.player, ends.stats, .bytes_to_player, packets);
+    const side = &self.shared.adapted[@backingInt(abi.Direction.from_backend)];
+    defer side.reset();
+    for (packets) |packet| try self.translate(ends, .from_backend, Packets.packetId(packet) orelse return error.MalformedBatch, packet);
+    if (side.forward.items.len != 0) try send(&self.player, ends.player, ends.stats, .bytes_to_player, side.forward.items);
+    // What the adapter answers for the client goes to the backend as it is, like an injected packet
+    if (side.back.items.len == 0 or self.upstream.phase != .ready or self.held_kick != null) return;
+    const backend = ends.backend orelse return;
+    var next_state: ?bedwire.State = null;
+    for (side.back.items) |packet| {
+        const id = Packets.packetId(packet) orelse return error.MalformedBatch;
+        if (!admits(self.upstream.session.state, .client, id)) return error.UntranslatablePacket;
+        if (try self.sentToBackend(Current.packetKind(id), packet)) |state| next_state = state;
+    }
+    try send(&self.upstream.session, backend, ends.stats, .bytes_to_backend, side.back.items);
+    if (next_state) |state| try self.advance(state);
 }
 
 pub fn send(session: anytype, sink: anytype, stats: *Stats, comptime counter: std.meta.FieldEnum(Stats), packets: []const []const u8) !void {
     var rest = packets;
-    var chunk = packets.len;
+    var chunk = @min(packets.len, limits.max_packets_per_batch);
     while (rest.len != 0) {
         const count = @min(chunk, rest.len);
         const span = trace.zone(@src(), "bedwire encode");
         defer span.end();
         const frame = session.encode(rest[0..count]) catch |err| {
-            if (err == error.NoSpaceLeft and count > 1) {
+            if (count > 1 and (err == error.NoSpaceLeft or err == error.LimitExceeded)) {
                 chunk = count / 2;
                 continue;
             }
@@ -1072,6 +1381,36 @@ pub fn send(session: anytype, sink: anytype, stats: *Stats, comptime counter: st
         stats.bump(messages(counter), 1);
         rest = rest[count..];
     }
+}
+
+test "expanded adapter output splits at the batch byte limit without duplicating packets" {
+    const Receiver = struct {
+        next: u8 = 1,
+
+        fn send(self: *@This(), frame: []const u8) !void {
+            try std.testing.expectEqual(603, frame.len);
+            try std.testing.expectEqual(self.next, frame[frame.len - 1]);
+            self.next += 1;
+        }
+    };
+    var pool: bedwire.BufferPool = try .init(std.testing.allocator, .{
+        .max_frame_bytes = 1024,
+        .max_batch_bytes = 1024,
+        .max_packet_bytes = 1024,
+    }, .{ .rx_slots = 1, .tx_slots = 1 });
+    defer pool.deinit();
+    var session: bedwire.Session = try .init(.server, .{ .pool = &pool, .policy = session_policy });
+    defer session.deinit();
+    session.state = .in_game;
+    var packets: [2][601]u8 = @splat(@splat(0));
+    for (&packets, 1..) |*packet, i| {
+        @memcpy(packet[0..2], "\xfc\x07"); // Unknown packet 1020
+        packet[600] = @intCast(i);
+    }
+    var receiver: Receiver = .{};
+    var stats: Stats = .{};
+    try send(&session, &receiver, &stats, .bytes_to_player, &.{ &packets[0], &packets[1] });
+    try std.testing.expectEqual(2, stats.messages_to_player);
 }
 
 fn messages(comptime bytes: std.meta.FieldEnum(Stats)) std.meta.FieldEnum(Stats) {
@@ -1150,7 +1489,7 @@ test "failed managed batches release replacement storage before the next player"
     defer plugins.deinit();
     try plugins.add(Replace.init, null);
     var storage: [16][]const u8 = undefined;
-    var shared: Shared = .{ .pool = undefined, .key = undefined, .keys = undefined, .batch = &storage, .translated = .init(gpa), .hooks = .{ .plugins = &plugins, .worker = 0 } };
+    var shared: Shared = .{ .pool = undefined, .key = undefined, .keys = undefined, .batch = &storage, .translated = .init(gpa), .adapted = @splat(.{ .arena = .init(gpa) }), .hooks = .{ .plugins = &plugins, .worker = 0 } };
     defer shared.translated.deinit();
     defer gpa.free(shared.scratch);
     var managed: Managed = .{ .gpa = gpa, .shared = &shared, .player = undefined, .upstream = undefined, .early = .init(0, 0, null) };
@@ -1193,7 +1532,7 @@ test "managed batches free storage when arena retention allocation fails" {
 test "a backend whose kick is held back is neither read nor sent to" {
     const gpa = std.testing.allocator;
     var storage: [1][]const u8 = .{"dropped"};
-    var shared: Shared = .{ .pool = undefined, .key = undefined, .keys = undefined, .batch = &storage, .translated = .init(gpa) };
+    var shared: Shared = .{ .pool = undefined, .key = undefined, .keys = undefined, .batch = &storage, .translated = .init(gpa), .adapted = @splat(.{ .arena = .init(gpa) }) };
     defer shared.translated.deinit();
     // Touching either session would fault, so getting through shows neither was used
     var managed: Managed = .{ .gpa = gpa, .shared = &shared, .player = undefined, .upstream = undefined, .early = .init(0, 0, null) };
@@ -1235,6 +1574,7 @@ test "entity tracking alone keeps player batches on the opaque relay" {
     defer plugins.deinit();
     var shared: Shared = undefined;
     shared.transfers = false;
+    shared.player_packets_per_second = 0;
     shared.external_transfers = false;
     shared.hooks = .{ .plugins = &plugins, .worker = 0 };
     var managed: Managed = .{ .gpa = std.testing.allocator, .shared = &shared, .player = undefined, .upstream = undefined, .early = .init(0, 0, null) };
@@ -1252,7 +1592,8 @@ test "entity tracking alone keeps player batches on the opaque relay" {
 
 test "typed plugin fields respect session phase and packet direction" {
     var managed: Managed = .{ .gpa = std.testing.allocator, .shared = undefined, .player = undefined, .upstream = undefined, .early = .init(0, 0, null) };
-    var checker: Checker = .{ .managed = &managed, .to_player = false };
+    var validated: ?protocol.BorrowedEnvelope = null;
+    var checker: Checker = .{ .managed = &managed, .to_player = false, .validated = &validated };
     managed.player.state = .resource_packs;
     try std.testing.expect(!checker.permits(.text));
     managed.player.state = .spawn_ready;
@@ -1321,15 +1662,18 @@ test "a duplicate legacy ack can't settle a step whose change isn't out yet" {
     try std.testing.expect(managed.consumeAck(.legacy)); // settles the via step
     try std.testing.expectEqual(@as(u32, 1), managed.dimension_acks);
 
-    // The target's change hasn't been queued: the duplicate advances no step
-    try std.testing.expect(!managed.consumeAck(.legacy));
+    // The target's change hasn't been queued: the duplicate is dropped without advancing a step
+    try std.testing.expect(managed.consumeAck(.legacy));
     try std.testing.expectEqual(@as(u32, 1), managed.dimension_acks);
     try std.testing.expectEqual(@as(u8, 1), managed.handoff_acks);
 
-    // Once it is out, the answer to it settles it
+    // Once it is out, the answer to it settles it, and a trailing duplicate waits unless the target sent its own change
     managed.handoff_pending_id = managed.nextLoadingId();
     try std.testing.expect(managed.consumeAck(.legacy));
     try std.testing.expectEqual(@as(u32, 2), managed.dimension_acks);
+    try std.testing.expect(managed.consumeAck(.legacy));
+    managed.unacked_legacy = 1;
+    try std.testing.expect(!managed.consumeAck(.legacy));
 }
 
 test "a forced silent step turns away the answers that arrive late" {

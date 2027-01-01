@@ -189,6 +189,67 @@ pub fn named(level: Level, name: []const u8, comptime format: []const u8, args: 
     emit(level, std.fmt.bufPrint(&label, "{s:<10}", .{name}) catch name, render(&buffer, format, args), false);
 }
 
+/// Owned by the plugin host from first load until all shutdown callbacks return.
+/// No plugin memory crosses the queue and slow sinks never block a producer on I/O.
+pub const PluginWriter = struct {
+    const Line = struct {
+        name: [64]u8 = undefined,
+        text: [max_message_len]u8 = undefined,
+        name_len: usize,
+        len: usize,
+        level: Level,
+    };
+    // Queue contention must not suspend a coroutine inside a plugin callback.
+    const queue_io = std.Io.Threaded.global_single_threaded.io();
+    buffer: [512]Line,
+    queue: Io.Queue(Line),
+    thread: std.Thread,
+    dropped: std.atomic.Value(u64),
+
+    pub fn start(gpa: std.mem.Allocator) !*PluginWriter {
+        const self = try gpa.create(PluginWriter);
+        errdefer gpa.destroy(self);
+        self.queue = .init(&self.buffer);
+        self.dropped = .init(0);
+        self.thread = try std.Thread.spawn(.{}, run, .{self});
+        return self;
+    }
+
+    pub fn stop(self: *PluginWriter, gpa: std.mem.Allocator) void {
+        self.queue.close(queue_io);
+        self.thread.join();
+        gpa.destroy(self);
+    }
+
+    pub fn submit(self: *PluginWriter, level: Level, name: []const u8, comptime format: []const u8, args: anytype) void {
+        if (!enabled(level)) return;
+        var line: Line = .{ .level = level, .name_len = undefined, .len = undefined };
+        const clamped = name[0..@min(name.len, line.name.len)];
+        line.name_len = (std.fmt.bufPrint(&line.name, "{s:<10}", .{clamped}) catch unreachable).len;
+        line.len = render(&line.text, format, args).len;
+        if ((self.queue.putUncancelable(queue_io, (&line)[0..1], 0) catch 0) == 0)
+            _ = self.dropped.fetchAdd(1, .monotonic);
+    }
+
+    fn run(self: *PluginWriter) void {
+        const clock = @import("clock.zig");
+        var next_report: u64 = 0;
+        while (true) {
+            const line = self.queue.getOneUncancelable(queue_io) catch null;
+            if (line) |value| {
+                emit(value.level, value.name[0..value.name_len], value.text[0..value.len], false);
+                if (self.dropped.load(.monotonic) == 0) continue;
+                const now = clock.ns(queue_io);
+                if (now < next_report) continue;
+                next_report = now + std.time.ns_per_s;
+            }
+            const dropped = self.dropped.swap(0, .monotonic);
+            if (dropped != 0 and enabled(.warn)) write(.warn, .plugin, "Dropped {d} plugin log lines because the queue was full", .{dropped});
+            if (line == null) break;
+        }
+    }
+};
+
 fn category(comptime scope: @EnumLiteral()) []const u8 {
     const name = comptime switch (scope) {
         .default => "Bifrost",
@@ -443,4 +504,62 @@ test "a log path naming a directory is refused, not rotated away" {
     if (configure(.{ .file = path })) |_| return error.TestUnexpectedResult else |_| {}
     try std.testing.expectEqual(Io.File.Kind.directory, (try tmp.dir.statFile(io, "logs/keep", .{})).kind);
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "logs/keep.1", .{}));
+}
+
+test "plugin log writer owns queued text, bounds overflow and drains on stop" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [256]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}/plugin.log", .{tmp.sub_path});
+    try configure(.{ .level = .err, .file = path });
+    defer configure(.{}) catch {};
+    const writer = try PluginWriter.start(std.testing.allocator);
+    var text = "name\none".*;
+    writer.submit(.info, "Lumos", "{s}", .{&text});
+    @memset(&text, 'z');
+    writer.submit(.info, "Lumos", "last", .{});
+    writer.stop(std.testing.allocator);
+    deinit();
+    var content: [1024]u8 = undefined;
+    const result = try tmp.dir.readFile(std.testing.io, "plugin.log", &content);
+    try std.testing.expect(std.mem.indexOf(u8, result, "name one\n") != null);
+    try std.testing.expect(std.mem.endsWith(u8, result, "last\n"));
+
+    const full = try std.testing.allocator.create(PluginWriter);
+    defer std.testing.allocator.destroy(full);
+    full.queue = .init(full.buffer[0..1]);
+    full.dropped = .init(0);
+    const long_name: [65]u8 = @splat('a');
+    full.submit(.err, &long_name, "one", .{});
+    full.submit(.err, "Lumos", "two", .{});
+    try std.testing.expectEqual(1, full.dropped.load(.monotonic));
+    const line = try full.queue.getOneUncancelable(PluginWriter.queue_io);
+    try std.testing.expectEqualStrings(long_name[0..64], line.name[0..line.name_len]);
+}
+
+test "alert burst benchmark file sink" {
+    if (builtin.mode != .fast) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [256]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}/burst.log", .{tmp.sub_path});
+    defer configure(.{}) catch {};
+    const clock = Io.Clock.awake;
+    for ([_]bool{ false, true, false, true }) |queued| {
+        try configure(.{ .level = .err, .file = path });
+        const writer = if (queued) try PluginWriter.start(std.testing.allocator) else null;
+        const start = clock.now(std.testing.io).nanoseconds;
+        for (0..200) |i| {
+            const line = "Mallory failed Reach x{d} on factions, 40ms";
+            if (writer) |w| w.submit(.warn, "Lumos", line, .{i}) else write(.warn, .lumos, line, .{i});
+        }
+        const submitted = clock.now(std.testing.io).nanoseconds;
+        if (writer) |w| w.stop(std.testing.allocator);
+        deinit();
+        const drained = clock.now(std.testing.io).nanoseconds;
+        var buffer: [32 * 1024]u8 = undefined;
+        const bytes = try tmp.dir.readFile(std.testing.io, "burst.log", &buffer);
+        try std.testing.expectEqual(200, std.mem.countScalar(u8, bytes, '\n'));
+        std.debug.print("file alerts=200 queued={} submit_us={d} drained_us={d}\n", .{ queued, @divTrunc(submitted - start, 1000), @divTrunc(drained - start, 1000) });
+    }
 }

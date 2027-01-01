@@ -4,6 +4,8 @@ const Config = @import("../config/Config.zig");
 const Health = @import("../backend/Health.zig");
 const NetherNet = @import("../net/NetherNet.zig");
 const Listener = @import("../net/Listener.zig");
+const Peer = @import("../net/Peer.zig");
+const RakNet = @import("../net/RakNet.zig");
 const Observer = @import("../protocol/Observer.zig");
 const proxy_key = @import("../session/proxy_key.zig");
 const Admission = @import("Admission.zig");
@@ -32,6 +34,7 @@ budget: Budget,
 health: Health,
 transport: NetherNet,
 listener: ?*Listener = null,
+raknet: ?*RakNet.Listener = null,
 proxies: []*Proxy,
 next_proxy: std.atomic.Value(usize) = .init(0),
 // Connections no worker had room for
@@ -97,8 +100,6 @@ pub fn create(gpa: std.mem.Allocator, io: std.Io, config: Config, options: Optio
         .private_backend_ice = config.private_backend_ice,
     });
     errdefer self.transport.deinit();
-    if (config.metrics_bind) |address| self.metrics = try address.listen(io, .{ .reuse_address = true });
-    errdefer if (self.metrics) |*server| server.deinit(io);
     self.health = .init(self.config.backends(), config.health_interval_ms, config.health_timeout_ms);
     self.proxies = try gpa.alloc(*Proxy, config.workers);
     errdefer gpa.free(self.proxies);
@@ -131,14 +132,46 @@ pub fn create(gpa: std.mem.Allocator, io: std.Io, config: Config, options: Optio
         // It only reaches the console, so only a console at trace wants it
         .trace = config.log_level == .trace,
     });
+    errdefer {
+        self.listener.?.destroy(gpa);
+        self.listener = null;
+    }
+    if (config.raknet_bind) |address| {
+        var raknet_versions: [7]u8 = undefined;
+        self.raknet = try RakNet.Listener.start(gpa, io, address, .{ .context = self, .accept = dispatch }, .{
+            .max_players = config.max_players,
+            .additional_versions = if (options.plugins) |plugins| try plugins.raknetVersions(&raknet_versions) else &.{},
+            .status = .{ .context = self, .get = raknetStatus },
+            .handshakes_per_second_per_ip = config.raknet_handshakes_per_second_per_ip,
+        });
+    }
+    if (config.metrics_bind) |address| {
+        self.metrics = address.listen(io, .{ .reuse_address = true }) catch |err| failed: {
+            log.warn("Metrics disabled, can't serve on {f}: {t}", .{ address, err });
+            break :failed null;
+        };
+        if (self.metrics != null and config.metrics_timings) {
+            for (self.proxies) |proxy| proxy.env.timings = &proxy.timings;
+        }
+    }
     return self;
 }
 
+fn closeMetrics(self: *Workers) void {
+    if (self.metrics) |*server| {
+        server.deinit(self.io);
+        self.metrics = null;
+    }
+}
+
 pub fn destroy(self: *Workers) void {
+    self.closeMetrics();
     if (self.listener) |listener| listener.destroy(self.gpa);
+    // Links hold connections that point into the listener, so it goes last
+    if (self.raknet) |raknet| raknet.stop();
     for (self.proxies) |proxy| proxy.destroy();
+    if (self.raknet) |raknet| raknet.destroy();
     self.transport.deinit();
-    if (self.metrics) |*server| server.deinit(self.io);
     self.admission.deinit();
     self.gpa.free(self.proxies);
     self.gpa.destroy(self);
@@ -149,14 +182,15 @@ pub fn localAddress(self: *const Workers) std.Io.net.IpAddress {
 }
 
 // The worker with the fewest players takes the next one; a full inbox passes them on
-fn dispatch(context: *anyopaque, connection: *NetherNet.Connection) void {
+fn dispatch(context: *anyopaque, arrival: Peer) void {
     const self: *Workers = @ptrCast(@alignCast(context));
     const first = lightest(self.proxies, self.next_proxy.fetchAdd(1, .monotonic));
     for (0..self.proxies.len) |offset| {
-        self.proxies[(first + offset) % self.proxies.len].adopt(connection) catch continue;
+        self.proxies[(first + offset) % self.proxies.len].adopt(arrival) catch continue;
         return;
     }
-    connection.destroy();
+    var peer = arrival;
+    peer.destroy();
     _ = self.dropped.fetchAdd(1, .monotonic);
 }
 
@@ -177,7 +211,15 @@ fn lightest(proxies: []const *Proxy, turn: usize) usize {
 
 // The server list asks for this on every refresh, from the HTTP tasks
 fn serverStatus(context: ?*anyopaque) anyerror!Listener.ServerStatus {
-    const self: *Workers = @ptrCast(@alignCast(context.?));
+    return status(@ptrCast(@alignCast(context.?)));
+}
+
+fn raknetStatus(context: *anyopaque) Listener.ServerStatus {
+    return status(@ptrCast(@alignCast(context)));
+}
+
+// Any thread, so only atomics and what create set
+fn status(self: *const Workers) Listener.ServerStatus {
     return .{
         .name = self.config.motd(),
         .protocol = protocol.protocol_version,
@@ -189,6 +231,10 @@ fn serverStatus(context: ?*anyopaque) anyerror!Listener.ServerStatus {
     };
 }
 
+pub fn raknetAddress(self: *const Workers) ?std.Io.net.IpAddress {
+    return if (self.raknet) |raknet| raknet.localAddress() else null;
+}
+
 pub fn metricsAddress(self: *const Workers) ?std.Io.net.IpAddress {
     return if (self.metrics) |server| server.socket.address else null;
 }
@@ -198,6 +244,7 @@ pub fn stop(self: *Workers) void {
 }
 
 pub fn run(self: *Workers) !void {
+    defer self.closeMetrics();
     const tasks = try self.gpa.alloc(std.Io.Future(void), self.proxies.len);
     defer self.gpa.free(tasks);
     var started: usize = 0;
@@ -224,7 +271,13 @@ pub fn run(self: *Workers) !void {
     defer if (keys_task) |*task| task.cancel(self.io);
     var console_task: ?std.Io.Future(void) = if (self.console) try self.io.concurrent(readConsole, .{self}) else null;
     defer if (console_task) |*task| task.cancel(self.io);
-    var metrics_task: ?std.Io.Future(void) = if (self.metrics != null) try self.io.concurrent(serveMetrics, .{self}) else null;
+
+    // Scrapes read plugin-owned counters. Join the reader before the caller unloads plugins.
+    var metrics_task: ?std.Io.Future(void) = if (self.metrics != null) self.io.concurrent(serveMetrics, .{self}) catch |err| failed: {
+        log.warn("Metrics disabled, can't start listener: {t}", .{err});
+        self.closeMetrics();
+        break :failed null;
+    } else null;
     defer if (metrics_task) |*task| task.cancel(self.io);
 
     for (tasks) |*task| task.await(self.io);
@@ -240,13 +293,11 @@ pub fn totals(self: *const Workers) Stats {
 
 pub fn writeMetrics(self: *const Workers, w: *std.Io.Writer) std.Io.Writer.Error!void {
     const totals_now = self.totals();
-    var timings: Metrics.Timings = .{};
-    for (self.proxies) |proxy| timings.add(&proxy.timings);
     try Metrics.value(w, "players_online", "gauge", "Players admitted and not yet gone.", self.admission.active.load(.monotonic));
     try Metrics.value(w, "links_active", "gauge", "Player links the workers hold.", totals_now.links_active);
     try Metrics.value(w, "sessions_accepted_total", "counter", "Players accepted.", totals_now.sessions_accepted);
     try Metrics.value(w, "sessions_rejected_total", "counter", "Players turned away.", totals_now.sessions_rejected);
-    try Metrics.header(w, "messages_total", "counter", "NetherNet messages forwarded.");
+    try Metrics.header(w, "messages_total", "counter", "Messages forwarded.");
     try w.print("bifrost_messages_total{{direction=\"to_backend\"}} {d}\nbifrost_messages_total{{direction=\"to_player\"}} {d}\n", .{ totals_now.messages_to_backend, totals_now.messages_to_player });
     try Metrics.header(w, "bytes_total", "counter", "Bytes forwarded.");
     try w.print("bifrost_bytes_total{{direction=\"to_backend\"}} {d}\nbifrost_bytes_total{{direction=\"to_player\"}} {d}\n", .{ totals_now.bytes_to_backend, totals_now.bytes_to_player });
@@ -262,6 +313,8 @@ pub fn writeMetrics(self: *const Workers, w: *std.Io.Writer) std.Io.Writer.Error
     try Metrics.value(w, "slow_players_total", "counter", "Players closed for not keeping up.", totals_now.slow_players);
     try Metrics.value(w, "player_floods_total", "counter", "Players closed for sending too much.", totals_now.player_floods);
     try Metrics.value(w, "packet_floods_total", "counter", "Players closed for sending too many packets.", totals_now.packet_floods);
+    try Metrics.value(w, "adapted_sessions_total", "counter", "Sessions of another protocol that a plugin adapts.", totals_now.adapted_sessions);
+    try Metrics.value(w, "adapter_failures_total", "counter", "Sessions closed because an adapter could not translate a packet.", totals_now.adapter_failures);
     try self.writeProtection(w);
     try Metrics.header(w, "login_failures_total", "counter", "Players who didn't get through login, by cause.");
     inline for (.{ "rejected", "unverifiable", "throttled", "login_timeout", "pack_timeout", "join_timeout" }, .{
@@ -272,6 +325,16 @@ pub fn writeMetrics(self: *const Workers, w: *std.Io.Writer) std.Io.Writer.Error
     try w.print("bifrost_backend_redirects_total{{result=\"proxied\"}} {d}\nbifrost_backend_redirects_total{{result=\"blocked\"}} {d}\n", .{ totals_now.backend_redirects, totals_now.redirects_blocked });
     try Metrics.value(w, "backends_connected_total", "counter", "Backend connections made.", totals_now.backends_connected);
     try Metrics.value(w, "backend_failures_total", "counter", "Backend connections that failed.", totals_now.backend_failures);
+    if (self.raknet) |raknet| {
+        const stats = raknet.statistics();
+        try Metrics.value(w, "raknet_sessions", "gauge", "RakNet sessions open, handshakes included.", stats.active_sessions);
+        try Metrics.value(w, "raknet_memory_bytes", "gauge", "Memory the RakNet sessions hold.", stats.session_memory_bytes);
+        try Metrics.value(w, "raknet_handshakes_total", "counter", "RakNet connections made.", stats.handshakes_completed);
+        try Metrics.value(w, "raknet_handshakes_rejected_total", "counter", "RakNet connection attempts refused.", stats.handshakes_rejected);
+        try Metrics.value(w, "raknet_retransmitted_datagrams_total", "counter", "RakNet datagrams sent again.", stats.retransmitted_datagrams);
+        try Metrics.value(w, "raknet_malformed_datagrams_total", "counter", "RakNet datagrams that made no sense.", stats.malformed_datagrams);
+        try Metrics.value(w, "raknet_dropped_datagrams_total", "counter", "RakNet datagrams dropped by a limit.", stats.dropped_datagrams);
+    }
     try Metrics.header(w, "backend_up", "gauge", "1 if the last health check passed.");
     for (self.health.backends, 0..) |*backend, i| {
         try w.writeAll("bifrost_backend_up{backend=\"");
@@ -293,9 +356,13 @@ pub fn writeMetrics(self: *const Workers, w: *std.Io.Writer) std.Io.Writer.Error
     try Metrics.value(w, "transfers_started_total", "counter", "Transfers started.", totals_now.transfers_started);
     try Metrics.value(w, "transfers_committed_total", "counter", "Transfers that finished.", totals_now.transfers_committed);
     try Metrics.value(w, "transfers_failed_total", "counter", "Transfers that failed or timed out.", totals_now.transfers_failed_before_commit + totals_now.transfers_failed_after_commit + totals_now.transfers_timed_out);
-    try Metrics.histogram(w, "turn_seconds", "Time each worker turn spends working.", &timings.turn);
-    try Metrics.histogram(w, "backend_dial_seconds", "Time to connect a player to a backend.", &timings.dial);
-    try Metrics.histogram(w, "transfer_seconds", "Time from transfer start to commit.", &timings.transfer);
+    if (self.metrics != null and self.config.metrics_timings) {
+        var timings: Metrics.Timings = .{};
+        for (self.proxies) |proxy| timings.add(&proxy.timings);
+        try Metrics.histogram(w, "turn_seconds", "Time each worker turn spends working.", &timings.turn);
+        try Metrics.histogram(w, "backend_dial_seconds", "Time to connect a player to a backend.", &timings.dial);
+        try Metrics.histogram(w, "transfer_seconds", "Time from transfer start to commit.", &timings.transfer);
+    }
     const plugins = self.plugins orelse return;
     try Metrics.header(w, "plugin_calls_total", "counter", "Plugin callbacks run.");
     for (plugins.loaded.items, 0..) |loaded, i| try pluginLine(w, "plugin_calls_total", loaded.label(), plugins.totals(i).calls);

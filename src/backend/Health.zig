@@ -1,6 +1,7 @@
 const std = @import("std");
 const Config = @import("../config/Config.zig");
 const Backend = @import("Backend.zig");
+const RakNet = @import("../net/RakNet.zig");
 
 const Health = @This();
 const log = @import("../log.zig").scoped(.backend);
@@ -128,14 +129,21 @@ fn check(self: *Health, io: std.Io, index: usize) void {
     var results: [2]ProbeResult = undefined;
     var select = Probe.init(io, &results);
     defer select.cancelDiscard();
-    const result = if (backend.transport == .nethernet)
-        probeAddress(&select, &backend.address, self.timeout_ms)
-    else if (self.iris) |iris| iris.probe(index, self.timeout_ms) else error.IrisUnavailable;
+    const result = switch (backend.transport) {
+        .nethernet => probeAddress(&select, query, .{ io, &backend.address }, self.timeout_ms),
+        // The lookup of a hostname has no timeout of its own
+        .raknet => probeAddress(&select, RakNet.probe, .{ io, &backend.address, self.timeout_ms }, self.timeout_ms),
+        .iris_unix, .iris_tls => if (self.iris) |iris| iris.probe(index, self.timeout_ms) else error.IrisUnavailable,
+    };
     const players_now = result catch |err| {
         if (err == error.Canceled) return;
         entry.status.store(.unhealthy, .release);
         if (!entry.probe_failed.swap(true, .monotonic))
-            log.warn("{f} is down: {s} ({t})", .{ backend.*, if (backend.transport == .nethernet) probeFailure(err) else @tagName(backend.transport), err })
+            log.warn("{f} is down: {s} ({t})", .{ backend.*, switch (backend.transport) {
+                .nethernet => probeFailure(err),
+                .raknet => RakNet.describe(err),
+                else => @tagName(backend.transport),
+            }, err })
         else
             log.debug("{f} still down: {t}", .{ backend.*, err });
         return;
@@ -168,15 +176,15 @@ pub fn probe(io: std.Io, address: std.Io.net.IpAddress, timeout_ms: u32) !u32 {
     var results: [2]ProbeResult = undefined;
     var select = Probe.init(io, &results);
     defer select.cancelDiscard();
-    return probeAddress(&select, &.{ .ip = address }, timeout_ms);
+    return probeAddress(&select, query, .{ io, &Backend.Address{ .ip = address } }, timeout_ms);
 }
 
 const ProbeResult = union(enum) { players: anyerror!u32, timeout: std.Io.Cancelable!void };
 const Probe = std.Io.Select(ProbeResult);
 
-fn probeAddress(select: *Probe, address: *const Backend.Address, timeout_ms: u32) !u32 {
+fn probeAddress(select: *Probe, comptime ask: anytype, args: anytype, timeout_ms: u32) !u32 {
     try select.concurrent(.timeout, std.Io.sleep, .{ select.io, std.Io.Duration.fromMilliseconds(timeout_ms), .awake });
-    try select.concurrent(.players, query, .{ select.io, address });
+    try select.concurrent(.players, ask, args);
     return switch (try select.await()) {
         .players => |players| players,
         .timeout => |result| {

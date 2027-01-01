@@ -9,7 +9,7 @@ How the source is laid out, which thread owns what and the path a packet takes. 
 |---|---|
 | `src/main.zig` | process start: config, logging, keys, plugins, the runtime and signals |
 | `src/config/` | `Config`, plain data with defaults, and the TOML `loader` |
-| `src/net/` | the NetherNet transport: `NetherNet` (dialing, tokens, native settings), `Listener` (signaling in), `Peer` (one end of a connection, with its backlog mark and drain-before-close) |
+| `src/net/` | the transports: `NetherNet` (dialing, tokens, native settings) with its `Listener` (signaling in), `RakNet` (its listener, dials and pings), `Iris`, and `Peer` (one end of a connection over any of them, with its backlog mark and drain-before-close) |
 | `src/proxy/` | `Workers` (the worker set, listener dispatch, console, minute report, protection sampling), `Proxy` (one worker), `Link` (one player), `Scheduler`, `Admission` (slots, pending logins, accounts) with its `Guard` (per-address abuse scores) and `Protection` (the attack level), budgets, stats and the metrics endpoint |
 | `src/backend/` | `Router` (which backend a player goes to), `Health` (probes, player counts, draining), `Dial` |
 | `src/protocol/` | `Observer` (watches a passthrough login), `Keys` (Microsoft's signing keys, reloaded and refreshed) |
@@ -32,9 +32,19 @@ Other threads reach a worker three ways, and each ends in one wake of its event:
 What workers share is atomic or has its own small lock: `Admission`, `Budget`, `Health`, `Keys` (a refcounted
 snapshot), `Stats` (one writer, read by the report and metrics) and the plugin `Handles` table.
 
+RakNet players share one UDP socket, read by a thread of its own so no worker's turn delays an acknowledgement. That
+thread copies messages into each connection's inbox and wakes its link; workers send straight from their turn. Both
+hold `RakNet.Listener.mutex` while they touch RakNet state, and the thread never waits for the network with it held.
+A RakNet backend connection has its own socket, read by one task under a lock per connection.
+
 libdatachannel runs ICE, DTLS and SCTP on its own threads. They copy each message into the connection's queue and
 notify; they never run proxy logic. Dials, transfer timers, health probes, the console and the metrics endpoint
 are separate tasks that only post back through the three paths above.
+
+`[nethernet] threads = 0` selects one RTC worker per CPU up to four. The patched usrsctp timer thread
+parks when no timers are pending and ticks every 10 ms while timers are outstanding. Even a stationary
+player sends input and receives transport acknowledgements. Reducing the RTC pool does
+not change the timer interval. Compare CPU and tail latency under load before changing the pool size.
 
 ## A packet's path
 
@@ -44,7 +54,9 @@ are separate tasks that only post back through the three paths above.
    reliable channel to verify it.
 4. Managed mode goes through `Managed.fromPlayer` or `fromBackend`. A batch nothing needs to read is relayed as
    is. Otherwise it is decompressed once and each packet passes `Batch.add`: id translation, plugin hooks, state
-   tracking. If every packet came through unchanged the original frame is sent, so nothing is compressed again.
+   tracking. Uncompressed packets borrow the peer's frame until the next read. Queues copy anything they keep.
+   Unchanged batches can reuse the frame when both sessions are compatible. Bedwire may still compress a
+   plaintext batch that crosses the destination's compression threshold.
 
 A side that falls behind stops the other from being read, see [Backpressure](limits.md#backpressure).
 

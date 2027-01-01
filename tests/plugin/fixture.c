@@ -150,6 +150,8 @@ BIFROST_EXPORT size_t bifrost_fixture_layout(uint64_t *out, size_t capacity) {
     FIELD(bifrost_host, list_players);
     FIELD(bifrost_host, player_account);
     FIELD(bifrost_host, security_stats);
+    FIELD(bifrost_host, register_protocol);
+    FIELD(bifrost_host, player_protocol);
     SIZE(bifrost_plugin);
     FIELD(bifrost_plugin, struct_size);
     FIELD(bifrost_plugin, abi_version);

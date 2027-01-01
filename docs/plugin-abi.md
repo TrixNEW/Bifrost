@@ -23,7 +23,8 @@ Plugins are single shared libraries with embedded `plugin.toml` metadata, descri
 need; subscriptions and commands can't be added later. Returning anything but `OK` unloads the plugin and fails
 startup. Bifrost refuses a plugin whose `abi_version` differs from `BIFROST_ABI_VERSION`, whose `struct_size` is
 smaller than it knows, or that asks for a capability bit it doesn't know. It also refuses one that subscribes to
-events, hooks packets or registers commands without declaring `EVENTS`, `PACKETS` or `COMMANDS`, and `spawn_task`
+events, hooks packets, registers commands or registers a protocol without declaring `EVENTS`, `PACKETS`, `COMMANDS`
+or `PROTOCOLS`, and `spawn_task`
 returns `UNSUPPORTED` without `TASKS`. `GAMEPLAY` and `ENTITIES` switch on the matching tracking described in
 [Gameplay and entity information](#gameplay-and-entity-information). Whatever a refused plugin registered is dropped with it. `spawn_task` and
 `post` also return `UNSUPPORTED` until initialization, metadata validation and registration all succeed, including
@@ -69,10 +70,10 @@ never inside it.
 
 | host function | where it may be called |
 |---|---|
-| `log`, `worker_count`, `backend_count`, `backend_name`, `player_name`, `player_info`, `player_account`, `security_stats`, `send_message`, `send_packet`, `post`, `disconnect`, `request_transfer` | any thread |
+| `log`, `worker_count`, `backend_count`, `backend_name`, `player_name`, `player_info`, `player_account`, `player_protocol`, `security_stats`, `send_message`, `send_packet`, `post`, `disconnect`, `request_transfer` | any thread |
 | `network_stats`, `player_gameplay`, `find_entity`, `list_entities` | a callback on this player's worker, use `post` from other threads |
 | `transfer`, `spawn_task` | inside a callback Bifrost is running |
-| `subscribe`, `subscribe_packet`, `register_command`, `register_command_info`, `set_description` | inside `bifrost_plugin_init` |
+| `subscribe`, `subscribe_packet`, `register_command`, `register_command_info`, `set_description`, `register_protocol` | inside `bifrost_plugin_init` |
 
 A restricted call made from your own thread returns `WRONG_THREAD` and does nothing. To act on a player from your
 own thread, `post` to their worker and make the call from the `done` callback.
@@ -191,12 +192,19 @@ Check `BIFROST_HOST_HAS(host, send_packet)` before calling
 managed mode, and is available from worker callbacks, task threads and plugin-owned threads after initialization.
 
 `bytes` is one complete packet with its canonical Bedrock header, at most 131072 bytes. Text and PlayerSkin in either
-direction, ToastRequest, NetworkStackLatency, UpdateBlock, SetActorData, InventorySlot, ModalFormRequest with valid JSON up to 64 KiB and player-type CorrectPlayerMovePrediction with finite values to players,
-ScriptMessage to the backend and nonnegative RequestChunkRadius to the backend are supported. Both sub-client indices must be zero. A latency marker sent from inside a backend packet hook leaves
+direction, ScriptMessage and nonnegative RequestChunkRadius to the backend, and the following packets to players are supported.
+
+- ToastRequest, NetworkStackLatency, UpdateBlock, SetActorData and InventorySlot
+- ModalFormRequest with valid JSON up to 64 KiB
+- Player-type CorrectPlayerMovePrediction with finite values
+- MovePlayer in reset (1, called respawn in protocol-zig) or teleport (2) mode with finite position, pitch, yaw and head yaw
+
+Both sub-client indices must be zero. A latency marker sent from inside a backend packet hook leaves
 after the batch holding that packet on the same ordered channel, so its echo shows the client has received everything before it.
 The client's echo travels to the backend like any other packet; a plugin that owns the marker should cancel it in a player packet hook.
 Validation uses the managed session's `Current` protocol profile. Unsupported IDs, login/handshake/resource-pack
-packets and world/entity packets are refused. The supported packets contain no entity IDs to translate; backend
+packets and unlisted world/entity packets are refused. Use client-visible runtime IDs for player-bound injections,
+including MovePlayer's player and mount IDs. Bifrost sends them without translation. Backend
 radius injection also updates the radius Bifrost replays during transfers. Use protocol-zig to encode raw packets in Zig, or encode modified
 fields into a callback's replacement buffer in C++ before submitting it. Input bytes are copied before return.
 
@@ -308,10 +316,11 @@ Only fields whose `available` bit is set are meaningful. An unset bit means unav
 | availability bit | meaning |
 |---|---|
 | `QUEUES` | `mtu` (1200), `queued_bytes` waiting in the data channels to that peer, and the receive queue's high-water message count in `queued_packets_high_water` |
+| `RTT`, `RELIABILITY`, `LOSS_ESTIMATE` | RakNet only: smoothed round trip, retransmission timeout, acknowledged, lost and resent datagrams, ACK and NACK records, recovery and ordering queues, congestion window, and lost datagrams per million sent |
 | `RATES` | messages and bytes per second each way over `rate_interval_ms`, sampled on demand, backend target only |
 
 NetherNet runs over SCTP inside libdatachannel, whose API exposes no round trip, retransmission or loss counters,
-so `RTT`, `RELIABILITY` and `LOSS_ESTIMATE` stay unset on both legs, as do jitter, duplicate, out-of-order and
+so `RTT`, `RELIABILITY` and `LOSS_ESTIMATE` stay unset on NetherNet legs, as do jitter, duplicate, out-of-order and
 anomaly counts. Their fields are left zero and their bits unset; Bifrost does not synthesize them from unrelated
 counters. The bit values and the struct layout are unchanged, so older plugins keep working and simply see fewer bits.
 
@@ -327,8 +336,8 @@ libdatachannel, which takes its lock briefly.
 API revision 3 adds `player_gameplay`, `find_entity` and `list_entities`. Bifrost is a proxy: it has no world, no
 physics and no say in the game, so everything here is what it saw on the wire, never authoritative state. Tracking is
 off unless a loaded plugin declares `BIFROST_CAPABILITY_GAMEPLAY` (the player) or `BIFROST_CAPABILITY_ENTITIES`
-(other entities). The listed packets are then decoded once more, about 50 to 90 ns each. With more than one
-backend every batch is already decoded for transfers, so that is the whole cost. With a single backend, in-game
+(other entities). Tracking can reuse the decoded packet from a validated hook when its bytes are unchanged.
+With multiple backends Bifrost already reads every batch for transfers. With a single backend, in-game
 player batches can otherwise skip decoding entirely, and so can backend batches when `[transfer] external = true`
 (otherwise they're read for Transfer packets); `GAMEPLAY` gives that up in both directions and `ENTITIES` only for
 backend batches, which cost a quarter to a third of managed echo throughput in the plugin relay benchmark. With
@@ -350,8 +359,8 @@ anything, and a field is cleared rather than kept when it can no longer be trust
 | `ATTRIBUTES` | `attributes`, `attributes_available` | `UpdateAttributes` for the player, for the eight vanilla names in `bifrost_attribute_kind` |
 | `EFFECTS` | `effects`, a 256-bit set of effect ids | `MobEffect` adds and removes for the player |
 
-`position_source` says who last set the position. `BACKEND` is where the backend put the player; `CLIENT` is where
-the client says it is, which a server-authoritative backend may still reject. After a backend teleport, dimension
+`position_source` describes the packet direction. `BACKEND` includes positions sent to the player by plugins.
+`CLIENT` is the position the client reports, which a server-authoritative backend may still reject. After a teleport, reset, dimension
 change or transfer, `teleport_pending` is 1 and client reports are ignored until the client handles the teleport,
 acknowledges the dimension or finishes the transfer sync. Bedrock player positions are at eye height.
 `sampled_at_ms` and `position_at_ms` use the awake clock, so their difference is the age of the position.
@@ -376,9 +385,8 @@ Not provided, and why:
   queries should ask the backend.
 - Bounding boxes, entity attributes, metadata and velocity. They live in actor metadata that Bifrost would have to
   decode on every `SetActorData`; nothing reads them today.
-- Setbacks and forced movement. With server-authoritative movement the backend owns the position. A `MovePlayer` from
-  the proxy would teleport the client while the backend still has it elsewhere, so the backend corrects it straight
-  back, and around transfers or dimension changes it can strand the client. Corrections belong to the backend.
+- Authoritative movement. Injecting `MovePlayer` changes the client's view. The backend still owns the position
+  and can override the setback. Avoid sending setbacks during dimension changes.
 - Backend integration. Authoritative positions, world queries and corrections need a protocol a backend implements,
   and no Bifrost backend counterpart exists yet, so none is defined. The intended contract: an optional, versioned
   channel per backend connection; requests are asynchronous with bounded per-player and global queues, answered on
@@ -428,7 +436,9 @@ Existing connection, authentication, backend selection and transfer callback ord
 combat, interaction, dimension or respawn events are added: packet subscriptions remain the source for those
 notifications and avoid extra decoding or disabling the existing relay fast path. No network anomaly event is
 invented from unsupported measurements. A plugin logging more than 200 lines a second has the rest dropped until the
-next second, and the drop count is logged with its next line after that.
+next second, and the drop count is logged with its next line after that. The host copies admitted plugin lines
+into a shared 512-line queue. A background thread timestamps and writes them, reports overflow and drains
+the queue on unload. Plugin lines can therefore appear after a later host diagnostic.
 
 ### Attack protection
 
@@ -448,18 +458,59 @@ verified, so `BACKEND_SELECTED` now follows `PLAYER_AUTHENTICATED` instead of pr
 login with `HOLD_LOGIN` still overlaps the dial. Passthrough order is unchanged. An account that logs in again ends
 its older session, which sees `PLAYER_DISCONNECTED` as usual.
 
+## Protocol adapters
+
+API revision 11 lets a plugin admit clients of one more protocol. Declare `BIFROST_CAPABILITY_PROTOCOLS` and call
+`register_protocol` inside init with a `bifrost_protocol_adapter`: the protocol number, the flags that describe its
+session, and `open`, `close` and `translate`. Bifrost copies the struct. Adapters require managed mode.
+Protocol zero is reserved, and each protocol can have one adapter.
+
+Bifrost keeps doing everything it does for a native session: framing, compression, encryption, login verification,
+limits, transfers and plugin hooks. All of that, and every other plugin, only ever sees native packets. The adapter
+sits at the edge of the player's connection:
+
+| direction | input | committed for `TO_BACKEND` | committed for `TO_PLAYER` |
+|---|---|---|---|
+| `FROM_PLAYER` | one packet in the adapter's protocol | native packets, handled as if the client had sent them | packets in the adapter's protocol, sent straight back |
+| `FROM_BACKEND` | one native packet, after hooks and ID rewrites | native packets for the backend, unseen by hooks like an injection | packets in the adapter's protocol |
+
+`translate` returns `PASS` to forward the input unchanged, `HANDLED` to forward only what it committed (nothing
+drops the packet) or `FAIL` to end the session. To emit a packet, `reserve` its largest possible size, write the
+whole packet with its header into the returned memory and `commit` the length used. `reserve` returns `NULL` past
+`max_packet_bytes` or if the output for this batch would exceed twice `max_batch_bytes` or twice
+`max_packets_per_batch` across both targets. A new reservation cancels any uncommitted one. The sink and the
+input are only valid during the call. Callbacks for one session never overlap and run on its worker.
+Bifrost passes the `state` from `open` to each translation and to `close`. It calls `close` once per successful
+`open`, even if login later fails.
+
+The flags tell Bifrost how the session starts, since that happens before any packet can be translated:
+
+| flag | meaning |
+|---|---|
+| `LOGIN_FIRST` | the client opens with Login under implicit raw DEFLATE, without RequestNetworkSettings. Required for now: a client that opens with RequestNetworkSettings is answered in the native layout |
+| `LEGACY_CHAIN` | Login carries a bare certificate chain, verified against Mojang's current and previous root keys, instead of a Microsoft token |
+| `CFB8` | the session encrypts with AES-256-CFB8 instead of CTR |
+| `FIXED_PACK_RESPONSE` | ResourcePackClientResponse has a one byte status and a 16-bit pack count |
+
+The packets the session layer reads itself must keep their native IDs and leading fields in the adapter's protocol:
+Login, PlayStatus, both handshakes, Disconnect, the resource pack packets, StartGame's two actor IDs,
+RequestChunkRadius's ID, ClientCacheStatus's ID and SetLocalPlayerAsInitialised. `raknet_version` adds a RakNet
+version to the RakNet listener. The listener accepts up to seven distinct additional versions and fails to start
+if plugins request more. `player_protocol` reports a player's protocol from any thread, and the native one
+for everyone else. Sessions with an adapter never use the opaque relay; native sessions are untouched apart from one
+null check per batch. The counters `adapted_sessions_total` and `adapter_failures_total` are in the metrics.
+
 ## Known limitations
 
 - Plugins load once at startup and unload at shutdown. There is no hot reload, and a crashing or hanging plugin
   takes the proxy with it.
 - Packet hooks, commands, messages and injection need managed mode. Passthrough only gets events, player
   information, networking snapshots and the transport-level disconnect.
-- Typed fields cover Text and RequestChunkRadius. Injection also accepts PlayerSkin either way, ToastRequest, NetworkStackLatency, UpdateBlock, SetActorData, InventorySlot, ModalFormRequest and CorrectPlayerMovePrediction to players and ScriptMessage to backends. Other packets are raw bytes.
+- Typed fields cover Text and RequestChunkRadius. See [packet injection](#packet-injection) for supported raw packets and directions.
 - Every hook, command or tracking capability that needs in-game batches turns off the opaque relay for that
   direction, and with more than one backend every batch is decoded anyway for transfers, as is every backend batch
-  while `[transfer] external = false`. A decoded batch that
-  no hook, command or ID translation changed still goes out as the frame it arrived in, so it pays for the
-  inflate but not for encoding and compressing again.
+  while `[transfer] external = false`. When both sessions are compatible, an unchanged batch can reuse its
+  original frame. A different compression threshold at the destination can still require compression.
 - `run` callbacks share one pool of `[limits] plugin_task_threads` threads (128 tasks in total, 32 per plugin), so a blocking
   task delays everyone's.
 - Player-side networking rates, jitter, duplicate, out-of-order and anomaly counts are not available.
@@ -471,7 +522,7 @@ its older session, which sees `PLAYER_DISCONNECTED` as usual.
 
 - `BIFROST_ABI_VERSION` changes only for a breaking change. Each side checks the other's `abi_version` and refuses
   a mismatch: Bifrost returns an error for the plugin, a plugin should return `INCOMPATIBLE`.
-- `BIFROST_API_REVISION` identifies the header's additive API revision, currently 10.
+- `BIFROST_API_REVISION` identifies the header's additive API revision, currently 11.
   Hosts from revision 7 expose `revision` at the end of the table. Check `BIFROST_HOST_HAS(host, revision)`
   before reading it. Continue checking each optional function with `BIFROST_HOST_HAS`. Keep the host pointer rather than copying a newer
   header's entire table from an older host. New player/network snapshot layouts are fixed in v1.
@@ -489,6 +540,9 @@ its older session, which sees `PLAYER_DISCONNECTED` as usual.
 - Enums and status codes can gain values; treat unknown ones as "not for me" rather than as errors.
 
 ## Verification
+
+API revision 11 adds [protocol adapters](#protocol-adapters): `register_protocol`, `player_protocol` and the
+`PROTOCOLS` capability. Nothing existing changed layout.
 
 API revision 10 adds `security_stats` and `PROTECTION_CHANGED`, and dials managed backends after verification.
 To migrate, rebuild against the new header; nothing existing changed layout. A plugin that relied on

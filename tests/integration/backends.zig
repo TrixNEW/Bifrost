@@ -95,7 +95,7 @@ test "backend hostname resolves on zio and private ICE bypasses a silent public 
     const connection = try private.dial(&backend);
     defer connection.destroy();
     try connection.send("private echo", .reliable);
-    const message = (try net.receive(connection, 4_000)) orelse return error.NoMessage;
+    const message = (try net.receiveNative(connection, 4_000)) orelse return error.NoMessage;
     try std.testing.expectEqualStrings("private echo", message.data);
 }
 
@@ -426,7 +426,8 @@ const Silent = struct {
         for (self.sockets[0..self.len], 0..) |socket, i| addresses[i] = socket.address;
         @memcpy(addresses[self.len..][0..live.len], live);
         var result = try fixtures.config(addresses[0 .. self.len + live.len]);
-        result.connect_timeout_ms = fixtures.dead_timeout_ms;
+        // The same deadline also covers the final live backend's handshake.
+        if (live.len == 0) result.connect_timeout_ms = fixtures.dead_timeout_ms;
         return result;
     }
 };
@@ -496,13 +497,15 @@ test "a player skips several dead backends before reaching a live one" {
     try live.start(io, .{});
     defer live.deinit();
     var running: Running = undefined;
-    try running.start(io, try silent.config(&.{live.address()}), .{});
+    const config = try silent.config(&.{live.address()});
+    try running.start(io, config, .{});
     defer running.deinit();
 
     var player: Player = try .connect(io, running.address());
     defer player.deinit();
     try player.send("\xfequeued");
-    try player.expect("\xfequeued");
+    // Budget for both silent dials before waiting for the live echo.
+    try std.testing.expectEqualSlices(u8, "\xfequeued", try player.next(4_000 + 3 * config.connect_timeout_ms));
     try player.roundTrip("\xfehello");
 
     running.stop();

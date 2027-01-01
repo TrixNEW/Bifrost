@@ -84,6 +84,18 @@ A handshake over these limits gets HTTP 503 before any WebRTC state is created. 
 within 10 s of applying the client's offer. Idle or slow sockets each hold a worker, which is why there are
 far more workers than one address may hold connections. Players behind one NAT share the per-IP counts, IPv6 counts per /64 and loopback is exempt.
 
+RakNet players skip signaling and have their own:
+
+| what | scope | limit | default |
+|---|---|---|---|
+| RakNet connections a second from one IP, and as many server list pings on top | whole proxy | `[raknet] max_handshakes_per_second_per_ip`, burst of 2x | 20 |
+| RakNet connections a second, and pings, from everyone | whole proxy | fixed | 20,000 each |
+| RakNet connections, joining included | whole proxy | `max_players` + 256 | 4352 |
+| one RakNet handshake | per connection | fixed | 5 s |
+| connected RakNet players waiting for a worker | whole proxy | fixed | 256 |
+
+Nothing is kept for an address before it answers with the cookie it was sent, so spoofed addresses cost no memory.
+
 Players are expected to reach the signaling port directly. Forwarding headers such as `X-Forwarded-For` are not
 trusted, so behind another HTTP proxy or CDN every player shares that proxy's address and the per-IP limits apply to
 all of them together. Raising `max_negotiations_per_ip` raises the per-IP connection cap with it, but such a setup
@@ -103,6 +115,9 @@ one TURN server share it, and IPv6 players share their /64. A player whose addre
 | received messages not yet read | per connection | fixed | 512 KiB / 512 messages |
 | messages sent but not yet taken by the peer | per connection | fixed | 1 MiB queued behind SCTP's own 1 MiB send buffer, then reading stops (see below) |
 | what SCTP had accepted when the peer closed while reading was paused | per connection | fixed | 1 MiB / 1024 messages |
+| one RakNet message | per connection | fixed | 2 MiB |
+| RakNet messages received and not yet read | per connection | fixed | the sender is held back at 1 MiB / 4096 messages, the connection closes at 9 MiB / 16,384 |
+| RakNet messages sent and not yet on the wire | per connection | fixed | reading stops at 1 MiB, the connection closes at 5 MiB |
 | Bedwire buffer pools | per worker | fixed, sized by the packet limits | 2.5 MiB for the passthrough observer |
 | plugin messages, posts, actions and injections | whole proxy / per plugin | fixed | 1024 / 256 items |
 | copied injection payloads | whole proxy / per plugin | fixed | 4 MiB / 1 MiB |
@@ -113,7 +128,7 @@ one TURN server share it, and IPv6 players share their /64. A player whose addre
 flushed, cleared or freed. A player that would go over it is disconnected; a transfer that would go over it fails
 before commit and the player stays where they were. Refusals are counted and reported every minute.
 
-Every link holds two NetherNet connections, one to the player and one to the backend. Their receive queues and
+Every link holds two connections, one to the player and one to the backend. Their receive queues and
 scratch buffers are reserved up front but only touched as they fill, so an idle player costs far less than the
 limits above.
 
@@ -132,9 +147,10 @@ limits above.
 A throttled login is told the server is busy (managed mode) before any signature is checked. Before login a
 batch holds a single packet and the handshake frame is capped, so a compressed bomb is refused before it inflates.
 A player over their packet or byte rate is disconnected as a flood; in passthrough this only applies until the Login is through, and
-unreliable messages are dropped until then, since the meter and the Login check only see the reliable channel. Batches
-relayed without decompressing count by their size on the wire, since the opaque relay never inflates them, and
-nothing the backend sends is metered. Plugin transfer and action calls past `max_concurrent`, or to a draining or full
+unreliable messages are dropped until then, since the meter and the Login check only see the reliable channel.
+With a packet limit, Bifrost decodes player batches to count packets and reuses unchanged frames when compression matches.
+Only a zero packet limit allows opaque player relay, which counts bytes on the wire. Backend traffic is unmetered.
+Plugin transfer and action calls past `max_concurrent`, or to a draining or full
 backend, get `BUSY`.
 
 ## Backpressure

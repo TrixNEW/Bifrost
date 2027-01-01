@@ -137,9 +137,11 @@ pub const Queue = struct {
     pub fn post(self: *Queue, item: Item) bool {
         self.lock.lock();
         const open = !self.closed;
+        // The worker takes every pending item in one swap. Only the first needs to wake it.
+        const wake = open and self.items.items.len == 0;
         if (open) self.items.appendAssumeCapacity(item);
         self.lock.unlock();
-        if (open) if (self.notify) |notify| notify.send();
+        if (wake) if (self.notify) |notify| notify.send();
         return open;
     }
 
@@ -178,13 +180,23 @@ test "a queue hands everything posted so far to its worker" {
     const gpa = std.testing.allocator;
     var queue: Queue = try .init(gpa, 4);
     defer queue.deinit(gpa);
+    const Counter = struct {
+        fn increment(raw: *anyopaque) void {
+            const n: *usize = @ptrCast(@alignCast(raw));
+            n.* += 1;
+        }
+    };
+    var wakes: usize = 0;
+    queue.notify = .{ .context = &wakes, .call = Counter.increment };
     var message: Message = undefined;
     try std.testing.expect(queue.post(.{ .message = &message }));
     try std.testing.expect(queue.post(.{ .message = &message }));
+    try std.testing.expectEqual(1, wakes);
     try std.testing.expectEqual(@as(usize, 2), queue.take().len);
     try std.testing.expect(queue.post(.{ .message = &message }));
     queue.close();
     try std.testing.expect(!queue.post(.{ .message = &message }));
+    try std.testing.expectEqual(2, wakes);
     try std.testing.expectEqual(@as(usize, 1), queue.take().len);
     try std.testing.expectEqual(@as(usize, 0), queue.take().len);
 

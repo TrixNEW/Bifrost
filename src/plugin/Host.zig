@@ -6,6 +6,7 @@ const Packets = @import("Packets.zig");
 const Work = @import("Work.zig");
 const injection = @import("injection.zig");
 const clock = @import("../clock.zig");
+const native_protocol = @import("bedrock_protocol").protocol_version;
 
 const Log = @import("../log.zig");
 const Loaded = Plugins.Loaded;
@@ -51,6 +52,8 @@ pub fn table(loaded: *Loaded) abi.Host {
         .list_players = hostListPlayers,
         .player_account = hostPlayerAccount,
         .security_stats = hostSecurityStats,
+        .register_protocol = hostRegisterProtocol,
+        .player_protocol = hostPlayerProtocol,
     };
 }
 
@@ -95,6 +98,33 @@ fn hostSecurityStats(context: *anyopaque, out: ?*abi.SecurityStats, capacity: us
     return .ok;
 }
 
+fn hostRegisterProtocol(context: *anyopaque, adapter: ?*const abi.ProtocolAdapter) callconv(.c) abi.Status {
+    const loaded = from(context);
+    const owner = loaded.owner;
+    if (!Work.hosted) return .wrong_thread;
+    if (owner.initializing.load(.acquire) != loaded) return .too_late;
+    if (!owner.options.packets) return .unsupported;
+    const given = adapter orelse return .invalid_argument;
+    if (given.struct_size < @sizeOf(abi.ProtocolAdapter)) return .invalid_argument;
+    if (given.translate == null or given.raknet_version > std.math.maxInt(u8)) return .invalid_argument;
+    if (@as(u32, @bitCast(given.flags)) & ~@as(u32, @bitCast(abi.ProtocolFlags.supported)) != 0) return .unsupported;
+    // A client that opens with RequestNetworkSettings is answered in the native layout, which only the native protocol reads
+    if (!given.flags.login_first) return .unsupported;
+    if (given.protocol == 0 or given.protocol == native_protocol or owner.adapter(given.protocol) != null) return .invalid_argument;
+    for (owner.pending_adapters.items) |other| if (other.protocol == given.protocol) return .invalid_argument;
+    var copy = given.*;
+    copy.struct_size = @sizeOf(abi.ProtocolAdapter);
+    owner.pending_adapters.append(owner.gpa, copy) catch return .failed;
+    return .ok;
+}
+
+fn hostPlayerProtocol(context: *anyopaque, player: abi.Player, out: ?*u32) callconv(.c) abi.Status {
+    const result = out orelse return .invalid_argument;
+    const value = from(context).owner.handles.protocol(player) orelse return .stale_handle;
+    result.* = if (value == 0) native_protocol else value;
+    return .ok;
+}
+
 fn from(context: *anyopaque) *Loaded {
     return @ptrCast(@alignCast(context));
 }
@@ -103,15 +133,40 @@ fn hostLog(context: *anyopaque, level: abi.LogLevel, message: abi.Str) callconv(
     const loaded = from(context);
     const now_ns = clock.ns(std.Options.debug_io);
     const dropped = loaded.admitLog(@truncate(now_ns / std.time.ns_per_s)) orelse return;
-    const name = loaded.category();
-    if (dropped != 0) Log.named(.warn, name, "Dropped {d} lines logged past the limit of {d} a second", .{ dropped, Plugins.max_log_lines_per_second });
+    if (dropped != 0) logLine(loaded, .warn, "Dropped {d} lines logged past the limit of {d} a second", .{ dropped, Plugins.max_log_lines_per_second });
     const ours: Log.Level = switch (level) {
         .err => .err,
         .warn => .warn,
         .info => .info,
         else => .debug,
     };
-    Log.named(ours, name, "{s}", .{message.slice()});
+    logLine(loaded, ours, "{s}", .{message.slice()});
+}
+
+fn logLine(loaded: *Loaded, level: Log.Level, comptime format: []const u8, args: anytype) void {
+    const name = loaded.category();
+    if (!@import("builtin").is_test) {
+        if (loaded.owner.log_writer) |writer| return writer.submit(level, name, format, args);
+    }
+    Log.named(level, name, format, args);
+}
+
+test "plugin log uses the test logger with or without a writer" {
+    var plugins: Plugins = try .init(std.testing.allocator, &.{}, .{});
+    defer plugins.deinit();
+    var loaded: Loaded = .{ .owner = &plugins, .library = null };
+    const host = table(&loaded);
+    host.log(host.context, .info, .of("before load"));
+    try std.testing.expect(loaded.log_window.load(.monotonic) != 0);
+
+    const writer = try std.testing.allocator.create(Log.PluginWriter);
+    defer std.testing.allocator.destroy(writer);
+    writer.queue = .init(writer.buffer[0..0]);
+    writer.dropped = .init(0);
+    plugins.log_writer = writer;
+    defer plugins.log_writer = null;
+    host.log(host.context, .info, .of("after load"));
+    try std.testing.expectEqual(0, writer.dropped.load(.monotonic));
 }
 
 fn hostSubscribe(context: *anyopaque, kind: abi.EventKind, callback: ?abi.EventFn, user: ?*anyopaque) callconv(.c) abi.Status {

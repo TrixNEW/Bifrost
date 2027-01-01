@@ -23,6 +23,7 @@ pub const Backend = @import("backend/Backend.zig");
 pub const Health = @import("backend/Health.zig");
 pub const NetherNet = @import("net/NetherNet.zig");
 pub const Listener = @import("net/Listener.zig");
+pub const RakNet = @import("net/RakNet.zig");
 pub const Peer = @import("net/Peer.zig");
 
 pub const Auth = Observer.Auth;
@@ -50,6 +51,7 @@ extern "c" fn mallopt(param: c_int, value: c_int) c_int;
 test {
     _ = log;
     _ = Proxy;
+    _ = Proxy.Link;
     _ = Workers;
     _ = Config;
     _ = loader;
@@ -60,6 +62,7 @@ test {
     _ = @import("proxy/Console.zig");
     _ = NetherNet;
     _ = Listener;
+    _ = RakNet;
     _ = Peer;
     _ = @import("net/Iris.zig");
     _ = @import("proxy/Scheduler.zig");

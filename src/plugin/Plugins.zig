@@ -163,6 +163,9 @@ loaded: std.ArrayList(*Loaded) = .empty,
 subscribers: [abi.EventKind.count]std.ArrayList(Subscriber) = @splat(.empty),
 pending: std.ArrayList(Pending) = .empty,
 pending_packets: std.ArrayList(Packets.Registration) = .empty,
+pending_adapters: std.ArrayList(abi.ProtocolAdapter) = .empty,
+// Only grows while plugins load, before any worker reads it
+adapters: std.ArrayList(abi.ProtocolAdapter) = .empty,
 registrations: std.ArrayList(Packets.Registration) = .empty,
 tables: [2]Packets.Table = .{ .{}, .{} },
 initializing: std.atomic.Value(?*Loaded) = .init(null),
@@ -173,6 +176,7 @@ commands: std.StringHashMapUnmanaged(Command) = .empty,
 pending_commands: std.ArrayList(PendingCommand) = .empty,
 queues: []Work.Queue,
 pool: ?*Pool = null,
+log_writer: ?*Log.PluginWriter = null,
 outstanding: std.atomic.Value(u32) = .init(0),
 messages: std.atomic.Value(u32) = .init(0),
 injection_bytes: std.atomic.Value(u32) = .init(0),
@@ -213,6 +217,8 @@ pub fn deinit(self: *Plugins) void {
     self.loaded.deinit(self.gpa);
     self.pending.deinit(self.gpa);
     self.pending_packets.deinit(self.gpa);
+    self.pending_adapters.deinit(self.gpa);
+    self.adapters.deinit(self.gpa);
     self.registrations.deinit(self.gpa);
     self.handles.deinit(self.gpa);
 }
@@ -223,6 +229,7 @@ pub fn add(self: *Plugins, entry: abi.InitFn, library: ?Library) !void {
 
 /// Takes ownership of `library` only on success.
 pub fn load(self: *Plugins, entry: abi.InitFn, library: ?Library, manifest: ?*const Metadata) !void {
+    if (self.log_writer == null) self.log_writer = try Log.PluginWriter.start(self.gpa);
     try self.loaded.ensureUnusedCapacity(self.gpa, 1);
     const loaded = try self.gpa.create(Loaded);
     errdefer self.gpa.destroy(loaded);
@@ -245,10 +252,12 @@ pub fn load(self: *Plugins, entry: abi.InitFn, library: ?Library, manifest: ?*co
 
     self.pending.clearRetainingCapacity();
     self.pending_packets.clearRetainingCapacity();
+    self.pending_adapters.clearRetainingCapacity();
     self.pending_commands.clearRetainingCapacity();
     defer {
         self.pending.clearRetainingCapacity();
         self.pending_packets.clearRetainingCapacity();
+        self.pending_adapters.clearRetainingCapacity();
         self.pending_commands.clearRetainingCapacity();
     }
     self.initializing.store(loaded, .release);
@@ -316,6 +325,8 @@ pub fn load(self: *Plugins, entry: abi.InitFn, library: ?Library, manifest: ?*co
         "PACKETS"
     else if (self.pending_commands.items.len != 0 and !caps.commands)
         "COMMANDS"
+    else if (self.pending_adapters.items.len != 0 and !caps.protocols)
+        "PROTOCOLS"
     else
         null;
     if (undeclared) |capability| {
@@ -334,7 +345,9 @@ pub fn load(self: *Plugins, entry: abi.InitFn, library: ?Library, manifest: ?*co
         name.* = try self.gpa.dupe(u8, item.name[0..item.len]);
         named += 1;
     }
+    try self.adapters.ensureUnusedCapacity(self.gpa, self.pending_adapters.items.len);
     if (self.pending_packets.items.len != 0) try self.addPacketHooks(loaded);
+    self.adapters.appendSliceAssumeCapacity(self.pending_adapters.items);
     for (self.pending_commands.items, names) |item, name| self.commands.putAssumeCapacityNoClobber(name, item.command);
     for (self.pending.items) |item| self.subscribers[@backingInt(item.kind)].appendAssumeCapacity(item.subscriber);
     if (caps.admission) {
@@ -351,6 +364,30 @@ pub fn load(self: *Plugins, entry: abi.InitFn, library: ?Library, manifest: ?*co
     loaded.ready.store(true, .release);
     Log.named(.info, meta.name(), "Loaded v{s}", .{meta.version()});
     if (meta.package.len != 0) Log.named(.debug, meta.name(), "Loaded from {s}: {s}", .{ meta.package, meta.description() });
+}
+
+/// The adapter a plugin registered for `protocol`. The pointer stays valid until the plugins unload.
+pub fn adapter(self: *const Plugins, protocol: u32) ?*const abi.ProtocolAdapter {
+    for (self.adapters.items) |*item| if (item.protocol == protocol) return item;
+    return null;
+}
+
+/// The RakNet versions the adapters ask for, without repeats and without the current one.
+pub fn raknetVersions(self: *const Plugins, buffer: []u8) ![]u8 {
+    var count: usize = 0;
+    for (self.adapters.items) |item| {
+        const version: u8 = @intCast(item.raknet_version);
+        if (version == 0 or version == 11 or std.mem.findScalar(u8, buffer[0..count], version) != null) continue;
+        if (count == buffer.len) return error.TooManyRakNetVersions;
+        buffer[count] = version;
+        count += 1;
+    }
+    return buffer[0..count];
+}
+
+pub fn hasLoginFirstAdapter(self: *const Plugins) bool {
+    // Registration currently requires login_first.
+    return self.adapters.items.len != 0;
 }
 
 pub fn metadata(self: *const Plugins, index: usize) *const Metadata {
@@ -388,6 +425,10 @@ pub fn unload(self: *Plugins) void {
         self.gpa.free(loaded.metadata.package);
         self.gpa.free(loaded.metrics);
         self.gpa.destroy(loaded);
+    }
+    if (self.log_writer) |writer| {
+        writer.stop(self.gpa);
+        self.log_writer = null;
     }
     // Plugin threads compare against this until their shutdown returns
     self.admission = null;
@@ -2278,4 +2319,67 @@ test "backend health queries validate indices and stay on the player's worker" {
     try testing.expectEqual(@as(usize, 1), state.calls);
     plugins.handles.release(first);
     try testing.expectEqual(abi.Status.stale_handle, api.backend_health(api.context, first, 0, &health));
+}
+
+test "alert burst benchmark" {
+    if (@import("builtin").mode != .fast) return error.SkipZigTest;
+    const Wake = struct {
+        event: std.Io.Event = .unset,
+        calls: usize = 0,
+        fn notify(ctx: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.calls += 1;
+            self.event.set(testing.io);
+        }
+    };
+    Probe.reset();
+    const gpa = std.heap.smp_allocator;
+    var plugins: Plugins = try .init(gpa, &.{}, .{});
+    defer plugins.deinit();
+    try plugins.add(Probe.first, null);
+    const host = Probe.seen_host.?;
+    var wake: Wake = .{};
+    plugins.attachWorker(0, .{ .context = &wake, .call = Wake.notify });
+    var samples: [10_000]u64 = undefined;
+    for ([_]usize{ 200, 1000, 10_000, 10_000 }) |n| {
+        wake.calls = 0;
+        const start = clock.ns(testing.io);
+        var i: usize = 0;
+        while (i < n) {
+            const player = try plugins.handles.acquire(gpa, .{ .context = &wake, .link = 1, .transfer = routedTransfer });
+            for (0..@min(n - i, 200)) |_| {
+                const before = clock.ns(testing.io);
+                try testing.expectEqual(abi.Status.ok, host.send_message(host.context, player, .of("Lumos: Mallory failed Reach (raw) dist=3.250")));
+                samples[i] = clock.ns(testing.io) - before;
+                i += 1;
+            }
+            try testing.expect(wake.event.isSet());
+            wake.event.reset();
+            plugins.handles.release(player);
+            plugins.drain(0, testing.io, null);
+            try testing.expectEqual(0, plugins.messages.load(.monotonic));
+        }
+        const elapsed = clock.ns(testing.io) - start;
+        std.mem.sort(u64, samples[0..n], {}, std.sort.asc(u64));
+        std.debug.print("alerts={d} elapsed_us={d} p95_ns={d} p99_ns={d} wakes={d} remaining={d}\n", .{ n, elapsed / 1000, samples[n * 95 / 100], samples[n * 99 / 100], wake.calls, plugins.messages.load(.monotonic) });
+    }
+    const cpu = std.Io.Clock.cpu_process;
+    const begin = cpu.now(testing.io).nanoseconds;
+    const start_ns = clock.ns(testing.io);
+    for (0..100) |_| {
+        const player = try plugins.handles.acquire(gpa, .{ .context = &wake, .link = 1, .transfer = routedTransfer });
+        for (0..200) |_| try testing.expectEqual(abi.Status.ok, host.send_message(host.context, player, .of("Lumos: Mallory failed Reach")));
+        wake.event.reset();
+        plugins.handles.release(player);
+        plugins.drain(0, testing.io, null);
+        try testing.io.sleep(.fromMilliseconds(10), .awake);
+    }
+    const idle = cpu.now(testing.io).nanoseconds;
+    const active_ms = (clock.ns(testing.io) - start_ns) / std.time.ns_per_ms;
+    try testing.io.sleep(.fromSeconds(1), .awake);
+    const end = cpu.now(testing.io).nanoseconds;
+    try testing.expectEqual(0, plugins.messages.load(.monotonic));
+    try testing.expectEqual(plugins.handles.slots.items.len, plugins.handles.free.items.len);
+    try testing.expect(!wake.event.isSet());
+    std.debug.print("sustained=20000 elapsed_ms={d} cpu_us={d} idle_1s_cpu_us={d} reusable_slots={d} live_messages=0\n", .{ active_ms, @divTrunc(idle - begin, 1000), @divTrunc(end - idle, 1000), plugins.handles.free.items.len });
 }

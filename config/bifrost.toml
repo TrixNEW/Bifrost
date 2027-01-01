@@ -3,6 +3,8 @@
 bind = "0.0.0.0:19132"
 # Prometheus metrics at http://<address>/metrics, off unless set
 # metrics = "127.0.0.1:9100"
+# Set false for counters and gauges only, without timing histograms
+# metrics_timings = false
 workers = 1
 # Shown in the server list
 motd = "Bifrost"
@@ -39,6 +41,13 @@ max_negotiations_per_ip = 4
 # Join requests a second, over the whole proxy and per address, before any WebRTC state exists
 max_joins_per_second = 128
 max_joins_per_second_per_ip = 4
+
+[raknet]
+# Also takes players over RakNet on this UDP address, which can be the same port as [server] bind. Off unless set,
+# and needs managed sessions, see docs/setup.md
+# bind = "0.0.0.0:19132"
+# Connection attempts a second from one IP, with a burst of 2x. Each join takes at least two
+# max_handshakes_per_second_per_ip = 20
 
 [limits]
 connect_timeout_ms = 5000
@@ -139,8 +148,12 @@ file_max_mb = 16
 name = "lobby"
 # IPv4, bracketed IPv6 or a hostname, e.g. "[::1]:19133" or "factions.tunnel:19133"
 address = "127.0.0.1:19133"
-# "nethernet" (default), "iris_unix" or "iris_tls". Iris requires Linux and managed sessions.
+# "nethernet" (default), "raknet", "iris_unix" or "iris_tls". All but nethernet require managed sessions, Iris
+# also Linux.
 transport = "nethernet"
+# RakNet only. Bedrock's own encryption to this backend. false saves CPU, for backends that have it turned off
+# themselves and are reached over a private network
+# encryption = true
 # The backend's base64 DER P-384 public key. Required with either Iris transport.
 # See docs/setup.md for socket permissions, certificates and identity pins.
 # iris_path = "/run/quark/lobby.sock"  # iris_unix only

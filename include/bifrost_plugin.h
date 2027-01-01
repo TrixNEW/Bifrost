@@ -14,7 +14,7 @@ extern "C" {
    The full contract is in docs/plugin-abi.md. */
 
 #define BIFROST_ABI_VERSION 1u
-#define BIFROST_API_REVISION 10u
+#define BIFROST_API_REVISION 11u
 #define BIFROST_NO_BACKEND UINT32_MAX
 #define BIFROST_NO_WORKER UINT32_MAX
 
@@ -250,6 +250,8 @@ typedef struct bifrost_entity {
 #define BIFROST_CAPABILITY_GAMEPLAY (UINT64_C(1) << 4)
 #define BIFROST_CAPABILITY_ENTITIES (UINT64_C(1) << 5)
 #define BIFROST_CAPABILITY_ADMISSION (UINT64_C(1) << 6)
+/* Revision 11: registers a protocol adapter. An older Bifrost refuses a plugin that declares it */
+#define BIFROST_CAPABILITY_PROTOCOLS (UINT64_C(1) << 7)
 
 typedef uint32_t bifrost_log_level;
 enum {
@@ -431,6 +433,64 @@ typedef uint32_t bifrost_packet_target;
 #define BIFROST_PACKET_TO_PLAYER ((bifrost_packet_target)0)
 #define BIFROST_PACKET_TO_BACKEND ((bifrost_packet_target)1)
 
+/* How a protocol's session differs from the native one before any packet can be translated */
+/* The client opens with Login and implicit raw DEFLATE, without RequestNetworkSettings */
+#define BIFROST_PROTOCOL_LOGIN_FIRST (UINT32_C(1) << 0)
+/* Login carries a bare certificate chain in place of a Microsoft token */
+#define BIFROST_PROTOCOL_LEGACY_CHAIN (UINT32_C(1) << 1)
+/* AES-256-CFB8 in place of CTR */
+#define BIFROST_PROTOCOL_CFB8 (UINT32_C(1) << 2)
+/* ResourcePackClientResponse has a one byte status and a 16-bit pack count */
+#define BIFROST_PROTOCOL_FIXED_PACK_RESPONSE (UINT32_C(1) << 3)
+
+typedef struct bifrost_protocol_session {
+    uint32_t struct_size;
+    uint32_t protocol;
+    uint32_t worker;
+} bifrost_protocol_session;
+
+typedef uint32_t bifrost_translate_result;
+#define BIFROST_TRANSLATE_PASS ((bifrost_translate_result)0)
+#define BIFROST_TRANSLATE_HANDLED ((bifrost_translate_result)1)
+#define BIFROST_TRANSLATE_FAIL ((bifrost_translate_result)2)
+
+/* Where a translation puts its packets. Only valid during the translate call that received it */
+typedef struct bifrost_packet_sink {
+    void *context;
+    /* Room for one whole packet, header included, until commit or the next reserve.
+       Returns NULL if the packet exceeds the budget shared by all callbacks and both targets in this batch. */
+    uint8_t *(*reserve)(void *context, size_t capacity) BIFROST_NOEXCEPT;
+    /* Queues the first len reserved bytes: for the player in the adapter's protocol, for the backend in the native one */
+    bifrost_status (*commit)(void *context, bifrost_packet_target target, size_t len) BIFROST_NOEXCEPT;
+} bifrost_packet_sink;
+
+typedef struct bifrost_translation {
+    uint32_t struct_size;
+    bifrost_direction direction;
+    uint32_t worker;
+    uint32_t id;
+    bifrost_player player;
+    void *state;
+    bifrost_str bytes;
+    const bifrost_packet_sink *sink;
+} bifrost_translation;
+
+/* Callbacks run on the session's worker and never overlap for one session */
+typedef struct bifrost_protocol_adapter {
+    uint32_t struct_size;
+    uint32_t protocol;
+    uint32_t flags;
+    /* A RakNet version the listener should accept besides its own, or 0 */
+    uint32_t raknet_version;
+    void *user;
+    /* state comes back in every translation and in close, which runs once for every successful open */
+    bifrost_status (*open)(void *user, const bifrost_protocol_session *session, void **state) BIFROST_NOEXCEPT;
+    void (*close)(void *user, void *state) BIFROST_NOEXCEPT;
+    /* FROM_PLAYER packets arrive in the adapter's protocol and FROM_BACKEND ones in the native protocol.
+       PASS forwards the packet as it is, HANDLED forwards only what was committed, FAIL ends the session */
+    bifrost_translate_result (*translate)(void *user, const bifrost_translation *call) BIFROST_NOEXCEPT;
+} bifrost_protocol_adapter;
+
 typedef void (*bifrost_event_fn)(void *user, const bifrost_event *event, bifrost_transfer_decision *decision) BIFROST_NOEXCEPT;
 
 typedef uint32_t bifrost_backend_health;
@@ -495,6 +555,10 @@ typedef struct bifrost_host {
     /* Revision 10, any thread from PROXY_STARTED on: copies what fits in capacity (at least 16 bytes) and sets
        out->struct_size to what it wrote */
     bifrost_status (*security_stats)(void *context, bifrost_security_stats *out, size_t capacity) BIFROST_NOEXCEPT;
+    /* Revision 11, inside init: clients of adapter->protocol may join, and their packets go through the adapter */
+    bifrost_status (*register_protocol)(void *context, const bifrost_protocol_adapter *adapter) BIFROST_NOEXCEPT;
+    /* Revision 11, any thread: the protocol the player's client speaks, the native one until its login is read */
+    bifrost_status (*player_protocol)(void *context, bifrost_player player, uint32_t *out) BIFROST_NOEXCEPT;
 } bifrost_host;
 
 /* Older hosts have a shorter table, so use this instead of sizeof */

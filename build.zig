@@ -9,6 +9,7 @@ const Context = struct {
     bedwire: *std.Build.Module,
     protocol: *std.Build.Module,
     zio: *std.Build.Module,
+    raknet: *std.Build.Module,
     native_prefix: []const u8,
     sanitize_thread: bool,
     libdeflate: bool,
@@ -66,11 +67,24 @@ pub fn build(b: *std.Build) void {
         .bedwire = undefined,
         .protocol = undefined,
         .zio = undefined,
+        .raknet = undefined,
         .native_prefix = b.option([]const u8, "native-prefix", "Where tools/setup-native installed libdatachannel") orelse
             (b.root.joinString(b.allocator, ".deps/native") catch @panic("out of memory")),
         .sanitize_thread = b.option(bool, "sanitize-thread", "Instrument Bifrost and nethernet with TSan, see tools/tsan.sh") orelse false,
         .libdeflate = b.option(bool, "libdeflate", "Compress managed sessions with libdeflate instead of std's flate") orelse true,
     };
+    // Register test options before a lazy dependency can defer configuration.
+    const filters: []const []const u8 = if (b.option([]const u8, "test-filter", "Run tests whose names contain this text")) |filter| &.{filter} else &.{};
+    const options = b.addOptions();
+    options.addOption(bool, "report", b.option(bool, "transfer-report", "Print transfer stress timings and memory") orelse false);
+    options.addOption(u32, "soak", b.option(u32, "soak", "Multiply the transfer stress rounds, e.g. 25 for a soak run") orelse 1);
+    options.addOption(?[]const u8, "quark_iris_config", b.option([]const u8, "quark-iris-config", "Managed configuration for two disposable Iris Quark backends"));
+    options.addOption(u16, "quark_players", b.option(u16, "quark-players", "Concurrent Quark benchmark players (1-500)") orelse 1);
+    options.addOption(?[]const u8, "quark_benchmark", b.option([]const u8, "quark-benchmark", "Managed config for a disposable Quark server with BIFROST_BENCHMARK=1"));
+    options.addOption(?[]const u8, "quark_backends", b.option([]const u8, "quark-backends", "Two running proxy-only Quark test addresses, separated by a comma"));
+    options.addOption(?[]const u8, "quark_proxy_key", b.option([]const u8, "quark-proxy-key", "Path to the test proxy key trusted by both Quark backends"));
+    options.addOption(?[]const u8, "quark_passthrough", b.option([]const u8, "quark-passthrough", "A running Quark test address with proxy-only and xbox-auth off, for passthrough"));
+
     const local = b.option(bool, "local-nethernet", "Use the sibling nethernet-zig checkout") orelse false;
     const net_args = .{ .target = ctx.target, .optimize = ctx.optimize, .@"native-prefix" = ctx.native_prefix, .@"sanitize-thread" = ctx.sanitize_thread };
     const nethernet = (if (local)
@@ -81,12 +95,14 @@ pub fn build(b: *std.Build) void {
     ctx.bedwire = b.dependency("bedwire", .{ .target = ctx.target, .optimize = ctx.optimize, .libdeflate = ctx.libdeflate }).module("bedwire");
     ctx.protocol = ctx.dependency("bedrock_protocol", "bedrock_protocol");
     ctx.zio = ctx.dependency("zio", "zio");
+    ctx.raknet = ctx.dependency("raknet", "raknet");
     ctx.bifrost = b.addModule("bifrost", .{
         .root_source_file = b.path("src/root.zig"),
         .target = ctx.target,
         .optimize = ctx.optimize,
         .imports = &.{
             .{ .name = "nethernet", .module = ctx.nethernet },
+            .{ .name = "raknet", .module = ctx.raknet },
             .{ .name = "zio", .module = ctx.zio },
             .{ .name = "toml", .module = ctx.dependency("toml", "toml") },
             .{ .name = "bedwire", .module = ctx.bedwire },
@@ -100,6 +116,8 @@ pub fn build(b: *std.Build) void {
         // Visibility alone only isolates shared libraries. rtc-zig and Iris
         // statically link Mbed TLS with different ABIs and allocators.
         const crypto = transport.link_objects.pop().?.other_step.root_module;
+        // Zig's fuzz runner does not provide Clang coverage callbacks for the bundled C library.
+        crypto.fuzz = false;
         if (ctx.rtc()) |rtc| isolateIrisTls(ctx, iris, rtc, crypto);
         for (crypto.link_objects.items) |obj| {
             const sources = obj.c_source_files;
@@ -123,7 +141,7 @@ pub fn build(b: *std.Build) void {
 
     addProxy(ctx);
     const plugin = addPluginSdk(ctx);
-    addTests(ctx, plugin);
+    addTests(ctx, plugin, filters, options);
     addBench(ctx, plugin.packet_filter);
 }
 
@@ -282,9 +300,8 @@ fn embedManifest(b: *std.Build, library: *std.Build.Step.Compile, path: []const 
     library.root_module.addIncludePath(files.getDirectory());
 }
 
-fn addTests(ctx: Context, plugin: Plugin) void {
+fn addTests(ctx: Context, plugin: Plugin, filters: []const []const u8, options: *std.Build.Step.Options) void {
     const b = ctx.b;
-    const filters: []const []const u8 = if (b.option([]const u8, "test-filter", "Run tests whose names contain this text")) |filter| &.{filter} else &.{};
     const unit_tests = b.addTest(.{ .root_module = ctx.bifrost, .filters = filters });
     const fuzz_tests = b.addTest(.{ .root_module = ctx.bifrost, .filters = &.{ "native packet codec and injection fuzz", "config loader fuzz" }, .use_llvm = true });
     const run_fuzz = b.addRunArtifact(fuzz_tests);
@@ -303,15 +320,6 @@ fn addTests(ctx: Context, plugin: Plugin) void {
     integration_tests.root_module.addAnonymousImport("default_config", .{ .root_source_file = b.path("config/bifrost.toml") });
     integration_tests.root_module.addAnonymousImport("maintenance_manifest", .{ .root_source_file = b.path("examples/maintenance/plugin.toml") });
     integration_tests.root_module.addAnonymousImport("packet_manifest", .{ .root_source_file = b.path("examples/packets/plugin.toml") });
-    const options = b.addOptions();
-    options.addOption(bool, "report", b.option(bool, "transfer-report", "Print transfer stress timings and memory") orelse false);
-    options.addOption(u32, "soak", b.option(u32, "soak", "Multiply the transfer stress rounds, e.g. 25 for a soak run") orelse 1);
-    options.addOption(?[]const u8, "quark_iris_config", b.option([]const u8, "quark-iris-config", "Managed configuration for two disposable Iris Quark backends"));
-    options.addOption(u16, "quark_players", b.option(u16, "quark-players", "Concurrent Quark benchmark players (1-500)") orelse 1);
-    options.addOption(?[]const u8, "quark_benchmark", b.option([]const u8, "quark-benchmark", "Managed config for a disposable Quark server with BIFROST_BENCHMARK=1"));
-    options.addOption(?[]const u8, "quark_backends", b.option([]const u8, "quark-backends", "Two running proxy-only Quark test addresses, separated by a comma"));
-    options.addOption(?[]const u8, "quark_proxy_key", b.option([]const u8, "quark-proxy-key", "Path to the test proxy key trusted by both Quark backends"));
-    options.addOption(?[]const u8, "quark_passthrough", b.option([]const u8, "quark-passthrough", "A running Quark test address with proxy-only and xbox-auth off, for passthrough"));
     options.addOptionPath("example_plugin", plugin.example.getEmittedBin());
     options.addOptionPath("c_plugin", plugin.c_fixture.getEmittedBin());
     options.addOptionPath("cpp_plugin", plugin.cpp_fixture.getEmittedBin());
@@ -353,7 +361,7 @@ fn addBench(ctx: Context, packet_filter: *std.Build.Step.Compile) void {
         .{ .name = "bench_options", .module = options.createModule() },
         .{ .name = "zio", .module = ctx.zio },
         .{ .name = "sample", .module = ctx.module("tests/support/sample.zig", &.{ .{ .name = "bedwire", .module = ctx.bedwire }, .{ .name = "bedrock_protocol", .module = ctx.protocol } }) },
-        .{ .name = "net", .module = ctx.module("tests/support/net.zig", &.{.{ .name = "nethernet", .module = ctx.nethernet }}) },
+        .{ .name = "net", .module = ctx.module("tests/support/net.zig", &.{ .{ .name = "nethernet", .module = ctx.nethernet }, .{ .name = "bifrost", .module = ctx.bifrost } }) },
     };
     // The driver keeps the default scheduler so only the proxy under test changes
     const driver = benchExe(ctx, "bifrost-bench", imports, "pinned");

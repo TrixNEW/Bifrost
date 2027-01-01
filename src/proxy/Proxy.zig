@@ -69,7 +69,7 @@ next_epoch: Transfer.State.Epoch = 0,
 mailbox_mutex: std.Io.Mutex = .init,
 mailbox: [mailbox_capacity]TransferRequest = undefined,
 mailbox_len: usize = 0,
-inbox: [inbox_capacity]*NetherNet.Connection = undefined,
+inbox: [inbox_capacity]Peer = undefined,
 inbox_len: usize = 0,
 evictions: [mailbox_capacity]u64 = undefined,
 evictions_len: usize = 0,
@@ -192,7 +192,6 @@ pub fn create(gpa: std.mem.Allocator, io: std.Io, config: Config, options: Optio
         .max_transfers = config.max_transfers,
         .next_epoch = &self.next_epoch,
         .events = .{ .plugins = options.plugins, .worker = options.worker },
-        .timings = &self.timings,
     };
     return self;
 }
@@ -223,14 +222,14 @@ pub fn destroy(self: *Proxy) void {
     self.gpa.destroy(self);
 }
 
-/// Any thread. Takes the connection, or leaves it with the caller when this worker is full or stopping.
-pub fn adopt(self: *Proxy, connection: *NetherNet.Connection) error{ Busy, Canceled }!void {
+/// Any thread. Takes the peer, or leaves it with the caller when this worker is full or stopping.
+pub fn adopt(self: *Proxy, peer: Peer) error{ Busy, Canceled }!void {
     {
         self.mailbox_mutex.lockUncancelable(self.io);
         defer self.mailbox_mutex.unlock(self.io);
         if (self.stop_requested.load(.acquire)) return error.Canceled;
         if (self.inbox_len == inbox_capacity) return error.Busy;
-        self.inbox[self.inbox_len] = connection;
+        self.inbox[self.inbox_len] = peer;
         self.inbox_len += 1;
         _ = self.players.fetchAdd(1, .monotonic);
     }
@@ -301,7 +300,7 @@ fn answer(self: *Proxy, request: Console.Request) void {
 
 fn drainMailbox(self: *Proxy) void {
     var requests: [mailbox_capacity]TransferRequest = undefined;
-    var arrivals: [inbox_capacity]*NetherNet.Connection = undefined;
+    var arrivals: [inbox_capacity]Peer = undefined;
     var evicted: [mailbox_capacity]u64 = undefined;
     var console_request: ?Console.Request = null;
     const count, const arrived, const evictions = counts: {
@@ -324,7 +323,7 @@ fn drainMailbox(self: *Proxy) void {
         link.ending("logged in from another location", null);
         _ = link.disconnect("Logged in from another location");
     };
-    for (arrivals[0..arrived]) |connection| self.welcome(connection);
+    for (arrivals[0..arrived]) |peer| self.welcome(peer);
     for (requests[0..count]) |request| self.startTransfer(request);
     if (console_request) |request| self.answer(request);
 }
@@ -463,12 +462,14 @@ fn drain(self: *Proxy) void {
 fn turn(self: *Proxy) void {
     self.scheduler.wait(sweep_interval_ms) catch return self.stop();
     if (self.stop_requested.load(.acquire)) return;
-    const busy_since = clock.ns(self.io);
-    defer {
+    const track_busy = self.admission.mode != .off;
+    const measure = track_busy or self.env.timings != null;
+    const busy_since = if (measure) clock.ns(self.io) else 0;
+    defer if (measure) {
         const busy_us = Metrics.sinceUs(self.io, busy_since);
-        self.timings.turn.record(busy_us);
-        self.stats.bump(.busy_us, busy_us);
-    }
+        if (self.env.timings) |timings| timings.turn.record(busy_us);
+        if (track_busy) self.stats.bump(.busy_us, busy_us);
+    };
 
     self.drainMailbox();
     const level = self.admission.level.load(.monotonic);
@@ -520,6 +521,7 @@ fn serviceReady(self: *Proxy) error{Canceled}!void {
             self.retire(link);
         }
     }
+    if (self.scheduler.iris) |iris| iris.flush();
 }
 
 fn retire(self: *Proxy, link: *Link) void {
@@ -531,9 +533,10 @@ fn retire(self: *Proxy, link: *Link) void {
     _ = self.players.fetchSub(1, .monotonic);
 }
 
-fn welcome(self: *Proxy, connection: *NetherNet.Connection) void {
-    self.accept(connection, NetherNet.remoteAddress(connection) orelse unknown_address) catch |err| {
-        connection.destroy();
+fn welcome(self: *Proxy, arrival: Peer) void {
+    var peer = arrival;
+    self.accept(peer, peer.address() orelse unknown_address) catch |err| {
+        peer.destroy();
         _ = self.players.fetchSub(1, .monotonic);
         self.stats.bump(.sessions_rejected, 1);
         const now_ms = clock.ms(self.io);
@@ -560,14 +563,14 @@ fn rejection(err: anyerror) []const u8 {
     };
 }
 
-/// The connection stays with the caller on error.
-fn accept(self: *Proxy, connection: *NetherNet.Connection, address: std.Io.net.IpAddress) !void {
+/// The peer stays with the caller on error.
+fn accept(self: *Proxy, peer: Peer, address: std.Io.net.IpAddress) !void {
     try self.admission.enter(self.io, address, clock.ms(self.io));
     errdefer self.admission.leave(self.io, address, .neutral, clock.ms(self.io));
     // Managed sessions dial once the login is verified, so only check there is somewhere to go
     if (self.managed != null and !self.router.available()) return error.NoBackendAvailable;
     try self.links.ensureUnusedCapacity(self.gpa, 1);
-    const link = try Link.create(&self.env, connection, address);
+    const link = try Link.create(&self.env, peer, address);
     errdefer link.release();
     link.id = std.math.add(u64, self.next_player, 1) catch return error.PlayerIdExhausted;
     self.next_player = link.id;
@@ -581,7 +584,7 @@ fn accept(self: *Proxy, connection: *NetherNet.Connection, address: std.Io.net.I
 }
 
 fn closeAll(self: *Proxy) void {
-    var arrivals: [inbox_capacity]*NetherNet.Connection = undefined;
+    var arrivals: [inbox_capacity]Peer = undefined;
     const arrived, const console_request = pending: {
         self.mailbox_mutex.lockUncancelable(self.io);
         defer self.mailbox_mutex.unlock(self.io);
@@ -592,7 +595,7 @@ fn closeAll(self: *Proxy) void {
         self.console_request = null;
         break :pending .{ arrived, request };
     };
-    for (arrivals[0..arrived]) |connection| connection.destroy();
+    for (arrivals[0..arrived]) |*peer| peer.destroy();
     _ = self.players.fetchSub(@intCast(arrived), .monotonic);
     if (console_request) |request| request.reply.finish(self.io, 0);
     while (self.links.pop()) |entry| self.retire(entry.value);
@@ -629,16 +632,16 @@ test "worker link IDs are retired after failed connections and never wrap" {
     var transport: NetherNet = undefined;
     const proxy = try Proxy.create(gpa, io, config, .{ .transport = &transport, .health = &health });
     defer proxy.destroy();
-    const connection: *NetherNet.Connection = undefined;
+    const peer: Peer = .{ .connection = undefined };
     const address: std.Io.net.IpAddress = .{ .ip4 = .loopback(1) };
     for (1..3) |id| {
-        try std.testing.expectError(error.NoBackendAvailable, proxy.accept(connection, address));
+        try std.testing.expectError(error.NoBackendAvailable, proxy.accept(peer, address));
         try std.testing.expectEqual(id, proxy.next_player);
         try std.testing.expectEqual(@as(usize, 0), proxy.links.count());
         try std.testing.expectEqual(@as(u32, 0), proxy.admission.active.load(.monotonic));
     }
     proxy.next_player = std.math.maxInt(u64);
-    try std.testing.expectError(error.PlayerIdExhausted, proxy.accept(connection, address));
+    try std.testing.expectError(error.PlayerIdExhausted, proxy.accept(peer, address));
     try std.testing.expectEqual(std.math.maxInt(u64), proxy.next_player);
     try std.testing.expectEqual(@as(u32, 0), proxy.admission.active.load(.monotonic));
 }
@@ -674,8 +677,8 @@ test "worker link registration cleans up allocation failures" {
             var transport: NetherNet = undefined;
             const proxy = try Proxy.create(gpa, std.testing.io, config, .{ .transport = &transport, .health = &health });
             defer proxy.destroy();
-            const connection: *NetherNet.Connection = undefined;
-            if (proxy.accept(connection, .{ .ip4 = .loopback(1) })) |_| return error.ExpectedRejection else |err| {
+            const peer: Peer = .{ .connection = undefined };
+            if (proxy.accept(peer, .{ .ip4 = .loopback(1) })) |_| return error.ExpectedRejection else |err| {
                 if (err != error.NoBackendAvailable) return err;
             }
             try std.testing.expectEqual(@as(u32, 0), proxy.admission.active.load(.monotonic));

@@ -15,9 +15,13 @@
             .url = "git+https://github.com/Bedrock-Phanatics/nethernet-zig#020549931f396f1fd4055bd46a293a5d28d32eb4",
             .hash = "nethernet-1.14.0-dprTqMyPDgAH7KfU5_Qu3GpmS3FoC3_TP8visrIyhHVF",
         },
+        .raknet = .{
+            .url = "git+https://github.com/Bedrock-Phanatics/raknet-zig#3f25e592bc43e91f68ab46e3b91c2e71104b9d33",
+            .hash = "zig_raknet-0.4.0-1HPoUyoSEABQ8Kwk-2N_r-0dIeZ-3sWtxw_oiRaUtQf8",
+        },
         .bedwire = .{
-            .url = "git+https://github.com/Bedrock-Phanatics/bedwire#1348ecf57c5503aaab43a8f1975d40bae6cb8240",
-            .hash = "bedwire-0.10.0-6vrYrbKyIQAiWOwbTRQ0ELxl7zQl6of8EwWQOzsqZ7z9",
+            .url = "git+https://github.com/Bedrock-Phanatics/bedwire#a015c5f531f172e2489835154b6e5f54af5f1073",
+            .hash = "bedwire-0.10.0-6vrYrVrXIQABQ-vO11D6NZ6yLh_W3XPFjasu4qOjLPoC",
         },
         .zio = .{
             .url = "git+https://github.com/lalinsky/zio#c0a6b5877c9bbc71d2d2c0b3374ce7fa61a4ec12",

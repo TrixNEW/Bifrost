@@ -209,7 +209,7 @@ takes players over RakNet beside NetherNet, with the same routing, limits and tr
 TCP and RakNet is UDP, so both can use port 19132; keep that port out of `[nethernet] port_min` to `port_max`. It
 needs the managed setup above: the player's login is verified first, then Bedrock's encryption handshake proves they
 hold its key, so a captured login is useless here too. Only the Minecraft version Bifrost speaks can join, on either
-transport.
+transport, unless a plugin [adapts another](plugin-abi.md#protocol-adapters).
 
 ## Other modes
 

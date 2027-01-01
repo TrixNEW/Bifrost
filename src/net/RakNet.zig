@@ -25,7 +25,6 @@ const idle_wait_ms = 100;
 const dialed_wait_ms = 50;
 const advertise_interval_ms = 1_000;
 const handshake_timeout_ms = 5_000;
-// Players accepted on RakNet and not yet taken by a worker
 const max_arrivals = 256;
 
 const config: raknet.Config = blk: {
@@ -45,13 +44,11 @@ fn milliseconds(ms: i64) std.Io.Timeout {
 
 /// Received messages, copied by the network side and read in order by one worker.
 const Inbox = struct {
-    // From here on the sender is held back, see `Connection.receive`
     const pause_bytes = 1024 * 1024;
     const pause_messages = 4 * 1024;
     // What can still follow a pause: everything one connection may have waiting for an earlier message
     const max_bytes = pause_bytes + 4 * max_message_bytes;
     const max_messages = 16 * 1024;
-    // Kept between bursts, the rest goes back to the allocator
     const idle_bytes = 16 * 1024;
 
     const Buffer = struct {
@@ -72,10 +69,8 @@ const Inbox = struct {
     mutex: Mutex = .init,
     filling: Buffer = .{},
     closed: bool = false,
-    // Worker only
     reading: Buffer = .{},
     read: usize = 0,
-    // Whether the last `next` left `filling` empty
     emptied: bool = false,
 
     fn deinit(self: *Inbox, gpa: std.mem.Allocator) void {
@@ -83,7 +78,6 @@ const Inbox = struct {
         self.reading.deinit(gpa);
     }
 
-    /// True once the sender should wait until the worker catches up.
     fn push(self: *Inbox, gpa: std.mem.Allocator, message: []const u8) error{ InboxFull, OutOfMemory }!bool {
         self.mutex.lockUncancelable(thread_io);
         defer self.mutex.unlock(thread_io);
@@ -92,6 +86,11 @@ const Inbox = struct {
         try filling.ends.ensureUnusedCapacity(gpa, 1);
         try filling.bytes.appendSlice(gpa, message);
         filling.ends.appendAssumeCapacity(@intCast(filling.bytes.items.len));
+        return self.shouldPause();
+    }
+
+    fn shouldPause(self: *const Inbox) bool {
+        const filling = &self.filling;
         return filling.bytes.items.len >= pause_bytes or filling.ends.items.len >= pause_messages;
     }
 
@@ -133,10 +132,8 @@ pub const Connection = struct {
     received_bytes: u64 = 0,
     sent_messages: u64 = 0,
     sent_bytes: u64 = 0,
-    // Under the lock
     notify: ?Notify = null,
     awaiting_drain: bool = false,
-    // Set under the lock, the worker checks it before taking that
     paused: std.atomic.Value(bool) = .init(false),
     end: End,
 
@@ -147,14 +144,14 @@ pub const Connection = struct {
 
     fn lock(self: *Connection) void {
         switch (self.end) {
-            .player => |player| player.listener.mutex.lockUncancelable(thread_io),
+            .player => |*player| player.listener.mutex.lockUncancelable(thread_io),
             .backend => |dialed| dialed.mutex.lockUncancelable(dialed.io),
         }
     }
 
     fn unlock(self: *Connection) void {
         switch (self.end) {
-            .player => |player| player.listener.mutex.unlock(thread_io),
+            .player => |*player| player.listener.mutex.unlock(thread_io),
             .backend => |dialed| dialed.mutex.unlock(dialed.io),
         }
     }
@@ -173,7 +170,7 @@ pub const Connection = struct {
 
     pub fn next(self: *Connection) error{ConnectionClosed}!?[]const u8 {
         const received = try self.inbox.next(self.gpa);
-        if (self.inbox.emptied and self.paused.load(.acquire)) self.setPaused(false);
+        if (self.inbox.emptied and self.paused.load(.acquire)) self.resumeIfReady();
         const message = received orelse return null;
         self.received_messages += 1;
         self.received_bytes += message.len;
@@ -201,7 +198,6 @@ pub const Connection = struct {
         self.sent_bytes += bytes.len;
     }
 
-    // Null once there is nothing left to measure
     fn statistics(self: *Connection) ?raknet.SessionStatistics {
         return switch (self.end) {
             .player => |player| if (player.session) |session| session.statistics() else null,
@@ -249,12 +245,12 @@ pub const Connection = struct {
     /// Worker only. Ends the connection at once if it is still open.
     pub fn destroy(self: *Connection) void {
         switch (self.end) {
-            .player => |player| {
+            .player => |*player| {
                 self.lock();
                 defer self.unlock();
                 self.notify = null;
                 if (self.awaiting_drain) player.listener.stopDraining(self);
-                if (self.end.player.session) |session| {
+                if (player.session) |session| {
                     session.setUserData(null);
                     session.closeNow();
                 }
@@ -271,10 +267,11 @@ pub const Connection = struct {
         self.wake();
     }
 
-    fn setPaused(self: *Connection, paused: bool) void {
+    fn resumeIfReady(self: *Connection) void {
         self.lock();
         defer self.unlock();
-        self.holdSender(paused);
+        // The producer may have refilled the inbox before we acquired its lock.
+        if (!self.inbox.shouldPause()) self.holdSender(false);
     }
 
     fn holdSender(self: *Connection, paused: bool) void {
@@ -295,7 +292,6 @@ pub const Connection = struct {
         self.wake();
     }
 
-    // True once the worker has been told there is room again
     fn drained(self: *Connection) bool {
         const stats = self.statistics();
         if (stats != null and stats.?.queued_payload_bytes > backlog_bytes / 2) return false;
@@ -305,7 +301,6 @@ pub const Connection = struct {
     }
 };
 
-/// What the server list shows.
 pub const Status = nethernet.EndpointServerStatus;
 
 pub const StatusSource = struct {
@@ -326,7 +321,6 @@ pub const Listener = struct {
     pub const Options = struct {
         max_players: u32,
         status: ?StatusSource = null,
-        // Tests raise it, their players all share one address
         handshakes_per_second_per_ip: u32 = 20,
     };
 
@@ -343,8 +337,7 @@ pub const Listener = struct {
     thread: ?std.Io.Future(void) = null,
     accept_task: ?std.Io.Future(void) = null,
     arrived: std.Io.Event = .unset,
-    arrivals: std.ArrayList(*Connection) = .empty,
-    // Connections whose worker waits for room to send
+    arrivals: std.Deque(*Connection) = .empty,
     draining: std.ArrayList(*Connection) = .empty,
     advertised_ms: i64 = 0,
     failures: u64 = 0,
@@ -364,7 +357,7 @@ pub const Listener = struct {
             .status = options.status,
         };
         errdefer self.threaded.deinit();
-        try self.arrivals.ensureTotalCapacity(gpa, max_arrivals);
+        try self.arrivals.ensureTotalCapacityPrecise(gpa, max_arrivals);
         errdefer self.arrivals.deinit(gpa);
         var listener_config = config;
         // Admission has the last word; the slack lets it turn a player away at once instead of leaving them to time out
@@ -397,8 +390,7 @@ pub const Listener = struct {
             self.server.closeWithCallbacks(self.callbacks());
             self.mutex.unlock(thread_io);
         }
-        for (self.arrivals.items) |connection| connection.destroy();
-        self.arrivals.clearRetainingCapacity();
+        while (self.arrivals.popFront()) |connection| connection.destroy();
     }
 
     /// Every connection has to be destroyed first.
@@ -444,7 +436,8 @@ pub const Listener = struct {
             };
             self.mutex.lockUncancelable(thread_io);
             defer self.mutex.unlock(thread_io);
-            _ = (if (readable)
+            // A zero deadline can mean unread datagrams from the last batch, even on a quiet socket.
+            _ = (if (readable or self.server.nextDeadline() == 0)
                 self.server.poll(milliseconds(1), self.callbacks())
             else
                 self.server.processTimers(@intCast(std.Io.Clock.awake.now(io).toMilliseconds()), self.callbacks())) catch |err| switch (err) {
@@ -491,12 +484,12 @@ pub const Listener = struct {
     fn takeArrival(self: *Listener) ?*Connection {
         self.mutex.lockUncancelable(thread_io);
         defer self.mutex.unlock(thread_io);
-        return if (self.arrivals.items.len == 0) null else self.arrivals.orderedRemove(0);
+        return self.arrivals.popFront();
     }
 
     fn onConnected(context: *anyopaque, session: *raknet.Session) error{ApplicationFailure}!void {
         const self: *Listener = @ptrCast(@alignCast(context));
-        if (self.arrivals.items.len == max_arrivals) return error.ApplicationFailure;
+        if (self.arrivals.len == max_arrivals) return error.ApplicationFailure;
         const connection = self.gpa.create(Connection) catch return error.ApplicationFailure;
         connection.* = .{
             .gpa = self.gpa,
@@ -504,7 +497,7 @@ pub const Listener = struct {
             .end = .{ .player = .{ .listener = self, .session = session } },
         };
         session.setUserData(connection);
-        self.arrivals.appendAssumeCapacity(connection);
+        self.arrivals.pushBackAssumeCapacity(connection);
         self.arrived.set(self.io);
     }
 
@@ -543,7 +536,7 @@ fn advertisement(buffer: []u8, status: Status, guid: u64, port: u16) error{Write
 // The client splits on every semicolon a backslash doesn't escape
 fn writeField(w: *std.Io.Writer, text: []const u8) !void {
     for (text) |byte| {
-        if (byte == ';') try w.writeByte('\\');
+        if (byte == ';' or byte == '\\') try w.writeByte('\\');
         try w.writeByte(byte);
     }
 }
@@ -578,9 +571,9 @@ const Dialed = struct {
             };
             self.mutex.lock(io) catch return;
             defer self.mutex.unlock(io);
-            // The worker can have closed it meanwhile
             if (self.client.isClosed()) return;
-            _ = (if (readable)
+            // A zero deadline can mean unread datagrams from the last batch, even on a quiet socket.
+            _ = (if (readable or self.client.nextDeadline() == 0)
                 self.client.poll(milliseconds(1), self.connection, onMessage)
             else
                 self.client.processTimersWithMessages(@intCast(std.Io.Clock.awake.now(io).toMilliseconds()), self.connection, onMessage)) catch |err| switch (err) {
@@ -640,12 +633,17 @@ pub fn probe(io: std.Io, address: *const Backend.Address, timeout_ms: u32) !u32 
     return playerCount(pong.advertisement);
 }
 
-// A server that shows nothing is still up, it just has no count
 fn playerCount(text: []const u8) u32 {
     var field: usize = 0;
     var start: usize = 0;
+    var escaped = false;
     for (text, 0..) |byte, i| {
-        if (byte != ';' or (i > 0 and text[i - 1] == '\\')) continue;
+        if (escaped) {
+            escaped = false;
+            continue;
+        }
+        escaped = byte == '\\';
+        if (byte != ';') continue;
         if (field == 4) return std.fmt.parseInt(u32, text[start..i], 10) catch 0;
         field += 1;
         start = i + 1;
@@ -668,9 +666,9 @@ pub fn describe(err: anyerror) []const u8 {
 
 test "server list entries escape separators and round trip the player count" {
     var buffer: [256]u8 = undefined;
-    const status: Status = .{ .name = "a;b", .protocol = 2259, .version = "1.26.70", .level = "Bifrost", .players = 7, .max_players = 20, .game_type = 0 };
+    const status: Status = .{ .name = "a;b\\", .protocol = 2259, .version = "1.26.70", .level = "Bifrost", .players = 7, .max_players = 20, .game_type = 0 };
     const text = try advertisement(&buffer, status, 42, 19132);
-    try std.testing.expectEqualStrings("MCPE;a\\;b;2259;1.26.70;7;20;42;Bifrost;Survival;1;19132;19132;", text);
+    try std.testing.expectEqualStrings("MCPE;a\\;b\\\\;2259;1.26.70;7;20;42;Bifrost;Survival;1;19132;19132;", text);
     try std.testing.expectEqual(@as(u32, 7), playerCount(text));
     try std.testing.expectEqual(@as(u32, 0), playerCount(""));
     try std.testing.expectEqual(@as(u32, 0), playerCount("MCPE;x;1;1;many;"));
@@ -700,4 +698,10 @@ test "an inbox keeps order across swaps, bounds itself and drains before it clos
     try std.testing.expectEqual(large.len, (try inbox.next(gpa)).?.len);
     try std.testing.expect(try inbox.next(gpa) == null);
     try std.testing.expect(inbox.reading.bytes.capacity <= Inbox.idle_bytes);
+
+    // A refill between the worker's swap and its resume check must keep the sender paused.
+    for (0..Inbox.pause_messages) |_| _ = try inbox.push(gpa, "");
+    try std.testing.expect(inbox.emptied and inbox.shouldPause());
+    _ = try inbox.next(gpa);
+    try std.testing.expect(!inbox.shouldPause());
 }

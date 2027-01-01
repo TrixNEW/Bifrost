@@ -202,13 +202,11 @@ test "a RakNet player that falls behind for a moment loses nothing" {
         const link = &rig.player.connection.end.raknet.end.backend.mutex;
         link.lockUncancelable(io);
         defer link.unlock(io);
-        // Longer than it takes to fill every queue between the backend and the player
-        try io.sleep(.fromMilliseconds(1_500), .awake);
+        try rig.running.waitForStat(.backlog_pauses, 1);
     }
     const received = try gpa.alloc(u8, 70_000);
     defer gpa.free(received);
     for (0..managed.Backend.torrent_messages) |_| try std.testing.expectEqual(64 * 1024, (try rig.player.nextGamePacket(received)).len);
-    try std.testing.expect(rig.stats().backlog_pauses >= 1);
     try rig.player.echo("caught up");
 }
 

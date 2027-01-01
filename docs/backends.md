@@ -38,6 +38,11 @@ which run Bedrock's encryption that RakNet itself lacks. The backend has to:
 `identity_key` pins the key the backend signs that handshake with. PocketMine-MP makes a new one every start, so it
 can't be pinned. Without a pin the connection is encrypted but not authenticated: use a private network.
 
+With ext-bedwire, point the backend at the server's UDP `raknet_port` and leave `raknet_encryption` enabled.
+The PHP handler must verify the proxy-signed Login against Bifrost's public key before calling `acceptLogin()`.
+The signaling allowlist applies only to NetherNet. Match Bifrost's protocol version in both the server options
+and the PHP packet codec. Protocol 2259 adds a recovery profile byte to NetworkSettings.
+
 ## Backend addresses
 
 Use `127.0.0.1:19133`, `[::1]:19133` or a hostname such as `factions.tunnel:19133` in

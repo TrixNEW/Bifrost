@@ -1244,8 +1244,14 @@ fn sendToPlayer(self: *Managed, ends: Ends, packets: []const []const u8) !void {
     // What the adapter answers for the client goes to the backend as it is, like an injected packet
     if (side.back.items.len == 0 or self.upstream.phase != .ready or self.held_kick != null) return;
     const backend = ends.backend orelse return;
-    for (side.back.items) |packet| if (!admits(self.upstream.session.state, .client, Packets.packetId(packet) orelse return error.MalformedBatch)) return error.UntranslatablePacket;
+    var next_state: ?bedwire.State = null;
+    for (side.back.items) |packet| {
+        const id = Packets.packetId(packet) orelse return error.MalformedBatch;
+        if (!admits(self.upstream.session.state, .client, id)) return error.UntranslatablePacket;
+        if (try self.sentToBackend(Current.packetKind(id), packet)) |state| next_state = state;
+    }
     try send(&self.upstream.session, backend, ends.stats, .bytes_to_backend, side.back.items);
+    if (next_state) |state| try self.advance(state);
 }
 
 pub fn send(session: anytype, sink: anytype, stats: *Stats, comptime counter: std.meta.FieldEnum(Stats), packets: []const []const u8) !void {

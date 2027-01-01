@@ -92,7 +92,12 @@ const Old = struct {
         if (call.id != game) return .pass;
         const payload = bytes[2..];
         // Something the old client can't answer itself
-        if (std.mem.eql(u8, payload, "up:ask") and !emit(call, .backend, game, &.{"answered"})) return .fail;
+        if (std.mem.eql(u8, payload, "up:ask")) {
+            const room = (call.sink.reserve(call.sink.context, 32) orelse return .fail)[0..32];
+            const radius = sample.typedPacket(room, .{ .request_chunk_radius = .{ .chunk_radius = 6, .max_chunk_radius = 10 } }) catch return .fail;
+            if (call.sink.commit(call.sink.context, .backend, radius.len) != .ok) return .fail;
+            if (!emit(call, .backend, game, &.{"answered"})) return .fail;
+        }
         return if (emit(call, .player, game, &.{ "down:", payload })) .handled else .fail;
     }
 };
@@ -244,17 +249,28 @@ test "a client of an adapted protocol logs in, plays and leaves, and a native pl
         try std.testing.expectEqualSlices(u8, large, payload[8..]);
     }
 
+    // The target replays the adapter's latest radius, not the client's original request.
+    try rig.running.proxy.requestTransfer(2, .of(0));
+    {
+        const native = rig.player;
+        rig.player = old;
+        defer rig.player = native;
+        try rig.waitFor(.transfers_committed, 1);
+    }
+    try std.testing.expectEqual(6, rig.a.requested_radius.load(.acquire));
+    try std.testing.expectEqual(10, rig.a.requested_max_radius.load(.acquire));
+
     // The native player's packets never meet the adapter
     try rig.player.echo("native");
     try std.testing.expectEqual(0, rig.stats().adapter_failures);
 
     old.destroy();
     left = true;
-    for (0..500) |_| {
-        if (Old.closed.load(.acquire) == 1) break;
-        rig.player.timeout_ms = 20;
-        rig.player.pump() catch |err| if (err != error.NoMessage) return err;
-    } else return error.AdapterNeverClosed;
+    try rig.pumpUntil({}, adapterClosed);
+}
+
+fn adapterClosed(_: void) bool {
+    return Old.closed.load(.acquire) == 1;
 }
 
 test "an adapter that can't translate a packet ends that session only" {
@@ -267,6 +283,7 @@ test "an adapter that can't translate a packet ends that session only" {
     defer old.destroy();
     try say(old, "break");
     try rig.waitFor(.adapter_failures, 1);
+    try rig.pumpUntil({}, adapterClosed);
     try rig.player.echo("still here");
 }
 

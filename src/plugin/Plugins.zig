@@ -373,11 +373,12 @@ pub fn adapter(self: *const Plugins, protocol: u32) ?*const abi.ProtocolAdapter 
 }
 
 /// The RakNet versions the adapters ask for, without repeats and without the current one.
-pub fn raknetVersions(self: *const Plugins, buffer: []u8) []u8 {
+pub fn raknetVersions(self: *const Plugins, buffer: []u8) ![]u8 {
     var count: usize = 0;
     for (self.adapters.items) |item| {
         const version: u8 = @intCast(item.raknet_version);
-        if (version == 0 or version == 11 or count == buffer.len or std.mem.findScalar(u8, buffer[0..count], version) != null) continue;
+        if (version == 0 or version == 11 or std.mem.findScalar(u8, buffer[0..count], version) != null) continue;
+        if (count == buffer.len) return error.TooManyRakNetVersions;
         buffer[count] = version;
         count += 1;
     }
@@ -385,8 +386,8 @@ pub fn raknetVersions(self: *const Plugins, buffer: []u8) []u8 {
 }
 
 pub fn hasLoginFirstAdapter(self: *const Plugins) bool {
-    for (self.adapters.items) |item| if (item.flags.login_first) return true;
-    return false;
+    // Registration currently requires login_first.
+    return self.adapters.items.len != 0;
 }
 
 pub fn metadata(self: *const Plugins, index: usize) *const Metadata {

@@ -110,7 +110,7 @@ fn hostRegisterProtocol(context: *anyopaque, adapter: ?*const abi.ProtocolAdapte
     if (@as(u32, @bitCast(given.flags)) & ~@as(u32, @bitCast(abi.ProtocolFlags.supported)) != 0) return .unsupported;
     // A client that opens with RequestNetworkSettings is answered in the native layout, which only the native protocol reads
     if (!given.flags.login_first) return .unsupported;
-    if (given.protocol == native_protocol or owner.adapter(given.protocol) != null) return .invalid_argument;
+    if (given.protocol == 0 or given.protocol == native_protocol or owner.adapter(given.protocol) != null) return .invalid_argument;
     for (owner.pending_adapters.items) |other| if (other.protocol == given.protocol) return .invalid_argument;
     var copy = given.*;
     copy.struct_size = @sizeOf(abi.ProtocolAdapter);

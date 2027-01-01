@@ -70,6 +70,8 @@ const Old = struct {
 
     fn translate(_: ?*anyopaque, call: *const abi.Translation) callconv(.c) abi.TranslateResult {
         if (@intFromPtr(call.state) < 0x1000) return .fail;
+        var version: u32 = 0;
+        if (api.player_protocol(api.context, call.player, &version) != .ok or version != old_protocol) return .fail;
         const bytes = call.bytes.slice();
         if (call.direction == .from_player) {
             if (call.id == control.PacketKind.resource_pack_client_response.id()) {
@@ -205,7 +207,8 @@ test "a client of an adapted protocol logs in, plays and leaves, and a native pl
     try startRig(&rig, &plugins);
     defer rig.deinit();
     var versions: [7]u8 = undefined;
-    try std.testing.expectEqualSlices(u8, &.{10}, plugins.raknetVersions(&versions));
+    try std.testing.expectEqualSlices(u8, &.{10}, try plugins.raknetVersions(&versions));
+    try std.testing.expectError(error.TooManyRakNetVersions, plugins.raknetVersions(versions[0..0]));
 
     const old = try joinOld(&rig);
     var left = false;
@@ -308,7 +311,7 @@ test "a Login for a protocol nobody adapts, or from a chain with another root, i
 
 test "an adapter is only taken during init, once per protocol, and never for the native protocol" {
     const Probe = struct {
-        var results: [6]abi.Status = undefined;
+        var results: [7]abi.Status = undefined;
         var late: *const abi.Host = undefined;
         fn pass(_: ?*anyopaque, _: *const abi.Translation) callconv(.c) abi.TranslateResult {
             return .pass;
@@ -325,6 +328,7 @@ test "an adapter is only taken during init, once per protocol, and never for the
             results[3] = host.register_protocol(host.context, &.{ .protocol = 900, .translate = pass });
             results[4] = host.register_protocol(host.context, &.{ .protocol = 419, .flags = flags, .translate = pass });
             results[5] = host.register_protocol(host.context, &.{ .protocol = 419, .flags = flags, .translate = pass });
+            results[6] = host.register_protocol(host.context, &.{ .protocol = 0, .flags = flags, .translate = pass });
             return .ok;
         }
         fn undeclared(host: *const abi.Host, plugin: *abi.Plugin) callconv(.c) abi.Status {
@@ -336,7 +340,7 @@ test "an adapter is only taken during init, once per protocol, and never for the
     var plugins: bifrost.Plugins = try .init(gpa, &.{}, .{});
     defer plugins.deinit();
     try plugins.add(Probe.init, null);
-    try std.testing.expectEqualSlices(abi.Status, &.{ .invalid_argument, .invalid_argument, .invalid_argument, .unsupported, .ok, .invalid_argument }, &Probe.results);
+    try std.testing.expectEqualSlices(abi.Status, &.{ .invalid_argument, .invalid_argument, .invalid_argument, .unsupported, .ok, .invalid_argument, .invalid_argument }, &Probe.results);
     try std.testing.expect(plugins.adapter(419) != null and plugins.hasLoginFirstAdapter());
     try std.testing.expectEqual(abi.Status.wrong_thread, Probe.late.register_protocol(Probe.late.context, &.{ .protocol = 430, .flags = .{ .login_first = true }, .translate = Probe.pass }));
     try std.testing.expectError(error.UndeclaredCapability, plugins.add(Probe.undeclared, null));

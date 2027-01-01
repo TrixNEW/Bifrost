@@ -136,14 +136,15 @@ pub fn create(gpa: std.mem.Allocator, io: std.Io, config: Config, options: Optio
         self.listener.?.destroy(gpa);
         self.listener = null;
     }
-    var raknet_versions: [7]u8 = undefined;
-    const adapted_versions = if (options.plugins) |plugins| plugins.raknetVersions(&raknet_versions) else raknet_versions[0..0];
-    if (config.raknet_bind) |address| self.raknet = try RakNet.Listener.start(gpa, io, address, .{ .context = self, .accept = dispatch }, .{
-        .max_players = config.max_players,
-        .additional_versions = adapted_versions,
-        .status = .{ .context = self, .get = raknetStatus },
-        .handshakes_per_second_per_ip = config.raknet_handshakes_per_second_per_ip,
-    });
+    if (config.raknet_bind) |address| {
+        var raknet_versions: [7]u8 = undefined;
+        self.raknet = try RakNet.Listener.start(gpa, io, address, .{ .context = self, .accept = dispatch }, .{
+            .max_players = config.max_players,
+            .additional_versions = if (options.plugins) |plugins| try plugins.raknetVersions(&raknet_versions) else &.{},
+            .status = .{ .context = self, .get = raknetStatus },
+            .handshakes_per_second_per_ip = config.raknet_handshakes_per_second_per_ip,
+        });
+    }
     if (config.metrics_bind) |address| {
         self.metrics = address.listen(io, .{ .reuse_address = true }) catch |err| failed: {
             log.warn("Metrics disabled, can't serve on {f}: {t}", .{ address, err });

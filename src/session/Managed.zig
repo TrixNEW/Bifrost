@@ -119,12 +119,16 @@ pub const Adapted = struct {
     // The translated packets, and those the adapter sent back the way the input came
     forward: std.ArrayList([]const u8) = .empty,
     back: std.ArrayList([]const u8) = .empty,
-    reserved: []u8 = &.{},
     bytes: usize = 0,
     failed: bool = false,
 
     // What a batch may hold, twice over, since one chunk can become several packets
     const max_bytes = 2 * limits.max_batch_bytes;
+    const max_packets = 2 * limits.max_packets_per_batch;
+
+    fn fits(self: *const Adapted, len: usize) bool {
+        return len <= max_bytes - self.bytes and self.forward.items.len + self.back.items.len < max_packets;
+    }
 
     fn deinit(self: *Adapted, gpa: std.mem.Allocator) void {
         self.forward.deinit(gpa);
@@ -135,7 +139,6 @@ pub const Adapted = struct {
     fn reset(self: *Adapted) void {
         self.forward.clearRetainingCapacity();
         self.back.clearRetainingCapacity();
-        self.reserved = &.{};
         self.bytes = 0;
         self.failed = false;
         _ = self.arena.reset(.{ .retain_with_limit = 256 * 1024 });
@@ -146,36 +149,61 @@ const Sink = struct {
     gpa: std.mem.Allocator,
     side: *Adapted,
     direction: abi.Direction,
+    reserved: []u8 = &.{},
+
+    fn discard(self: *Sink) void {
+        self.side.arena.allocator().free(self.reserved);
+        self.reserved = &.{};
+    }
 
     fn reserve(context: *anyopaque, capacity: usize) callconv(.c) ?[*]u8 {
         const self: *Sink = @ptrCast(@alignCast(context));
         const side = self.side;
-        if (capacity == 0 or capacity > limits.max_packet_bytes or capacity > Adapted.max_bytes - side.bytes) return null;
-        side.reserved = side.arena.allocator().alloc(u8, capacity) catch {
+        self.discard();
+        if (capacity == 0 or capacity > limits.max_packet_bytes or !side.fits(capacity)) return null;
+        self.reserved = side.arena.allocator().alloc(u8, capacity) catch {
             side.failed = true;
             return null;
         };
-        return side.reserved.ptr;
+        return self.reserved.ptr;
     }
 
     fn commit(context: *anyopaque, target: abi.PacketTarget, len: usize) callconv(.c) abi.Status {
         const self: *Sink = @ptrCast(@alignCast(context));
         const side = self.side;
-        if (len == 0 or len > side.reserved.len or @backingInt(target) > 1) return .invalid_argument;
+        if (len == 0 or len > self.reserved.len or @backingInt(target) > 1) return .invalid_argument;
         const onward: abi.PacketTarget = if (self.direction == .from_player) .backend else .player;
         const list = if (target == onward) &side.forward else &side.back;
-        list.append(self.gpa, side.reserved[0..len]) catch {
+        list.append(self.gpa, self.reserved[0..len]) catch {
             side.failed = true;
             return .failed;
         };
         side.bytes += len;
-        side.reserved = &.{};
+        if (len < self.reserved.len) _ = side.arena.allocator().resize(self.reserved, len);
+        self.reserved = &.{};
         return .ok;
     }
 };
 
+test "adapter reservations expire and only committed bytes occupy the arena" {
+    const gpa = std.testing.allocator;
+    var side: Adapted = .{ .arena = .init(gpa) };
+    defer side.deinit(gpa);
+    var sink: Sink = .{ .gpa = gpa, .side = &side, .direction = .from_player };
+    try std.testing.expect(Sink.reserve(&sink, 1024) != null);
+    try std.testing.expect(Sink.reserve(&sink, 0) == null);
+    try std.testing.expectEqual(abi.Status.invalid_argument, Sink.commit(&sink, .backend, 1));
+    for (0..64) |i| {
+        const room = Sink.reserve(&sink, 4096) orelse return error.NoSpaceLeft;
+        room[0] = @intCast(i);
+        try std.testing.expectEqual(abi.Status.ok, Sink.commit(&sink, .backend, 1));
+    }
+    try std.testing.expect(side.arena.queryCapacity() < 64 * 4096);
+    for (side.forward.items, 0..) |bytes, i| try std.testing.expectEqual(i, bytes[0]);
+}
+
 pub const Hooks = struct {
-    plugins: *const Plugins,
+    plugins: *Plugins,
     worker: u32,
 };
 
@@ -266,7 +294,12 @@ pub fn create(gpa: std.mem.Allocator, shared: *Shared, security: Peer.Security, 
 }
 
 pub fn destroy(self: *Managed) void {
-    if (self.adapter) |adapter| if (adapter.close) |close| close(adapter.user, self.adapter_state);
+    if (self.adapter) |adapter| if (adapter.close) |close| {
+        const hooks = self.shared.hooks.?;
+        const scope: Work.Scope = .enter(hooks.worker, hooks.plugins);
+        defer scope.leave();
+        close(adapter.user, self.adapter_state);
+    };
     self.player.deinit();
     self.upstream.deinit();
     if (self.identity) |*identity| identity.deinit();
@@ -749,6 +782,7 @@ fn adopt(self: *Managed, ends: Ends, payload: []const u8) !void {
     self.player = player;
     self.adapter = adapter;
     self.adapter_state = state;
+    hooks.plugins.handles.setProtocol(self.plugin_player, version);
     self.player_phase = .login;
     ends.stats.bump(.adapted_sessions, 1);
 }
@@ -921,11 +955,13 @@ fn relayFromPlayer(self: *Managed, ends: Ends, packets: *bedwire.Packets, frame:
         try self.translate(ends, .from_player, packet.id, packet.bytes);
         for (first..side.forward.items.len) |index| {
             const native = side.forward.items[index];
-            try self.fromPlayerPacket(ends, &pass, Packets.packetId(native) orelse return error.MalformedBatch, native);
+            const id = Packets.packetId(native) orelse return error.MalformedBatch;
+            if (!admits(self.player.state, .client, id)) return error.UntranslatablePacket;
+            try self.fromPlayerPacket(ends, &pass, id, native);
         }
     }
     try pass.batch.finish(frame, pass.total, pass.intact);
-    if (side.back.items.len != 0) try sendChunked(&self.player, ends.player, ends.stats, .bytes_to_player, side.back.items);
+    if (side.back.items.len != 0) try send(&self.player, ends.player, ends.stats, .bytes_to_player, side.back.items);
     if (pass.next_state) |state| try self.advance(state);
     if (pass.next_state == .in_game and !self.commands_sent) if (self.pluginCommands()) |plugins| {
         var arena: std.heap.ArenaAllocator = .init(self.gpa);
@@ -962,6 +998,7 @@ fn translate(self: *Managed, ends: Ends, direction: abi.Direction, id: u10, byte
     const hooks = self.shared.hooks.?;
     const side = &self.shared.adapted[@backingInt(direction)];
     var sink: Sink = .{ .gpa = self.gpa, .side = side, .direction = direction };
+    defer sink.discard();
     const result = result: {
         const span = trace.zone(@src(), "protocol adapter");
         defer span.end();
@@ -979,7 +1016,11 @@ fn translate(self: *Managed, ends: Ends, direction: abi.Direction, id: u10, byte
     };
     if (side.failed) return error.OutOfMemory;
     switch (result) {
-        .pass => try side.forward.append(self.gpa, bytes),
+        .pass => {
+            if (!side.fits(bytes.len)) return error.LimitExceeded;
+            try side.forward.append(self.gpa, bytes);
+            side.bytes += bytes.len;
+        },
         .handled => {},
         else => {
             ends.stats.bump(.adapter_failures, 1);
@@ -1199,33 +1240,23 @@ fn sendToPlayer(self: *Managed, ends: Ends, packets: []const []const u8) !void {
     const side = &self.shared.adapted[@backingInt(abi.Direction.from_backend)];
     defer side.reset();
     for (packets) |packet| try self.translate(ends, .from_backend, Packets.packetId(packet) orelse return error.MalformedBatch, packet);
-    if (side.forward.items.len != 0) try sendChunked(&self.player, ends.player, ends.stats, .bytes_to_player, side.forward.items);
+    if (side.forward.items.len != 0) try send(&self.player, ends.player, ends.stats, .bytes_to_player, side.forward.items);
     // What the adapter answers for the client goes to the backend as it is, like an injected packet
     if (side.back.items.len == 0 or self.upstream.phase != .ready or self.held_kick != null) return;
     const backend = ends.backend orelse return;
     for (side.back.items) |packet| if (!admits(self.upstream.session.state, .client, Packets.packetId(packet) orelse return error.MalformedBatch)) return error.UntranslatablePacket;
-    try sendChunked(&self.upstream.session, backend, ends.stats, .bytes_to_backend, side.back.items);
-}
-
-// An adapter can turn one batch into more packets than a batch holds
-fn sendChunked(session: anytype, sink: anytype, stats: *Stats, comptime counter: std.meta.FieldEnum(Stats), packets: []const []const u8) !void {
-    var rest = packets;
-    while (rest.len != 0) {
-        const count = @min(rest.len, limits.max_packets_per_batch);
-        try send(session, sink, stats, counter, rest[0..count]);
-        rest = rest[count..];
-    }
+    try send(&self.upstream.session, backend, ends.stats, .bytes_to_backend, side.back.items);
 }
 
 pub fn send(session: anytype, sink: anytype, stats: *Stats, comptime counter: std.meta.FieldEnum(Stats), packets: []const []const u8) !void {
     var rest = packets;
-    var chunk = packets.len;
+    var chunk = @min(packets.len, limits.max_packets_per_batch);
     while (rest.len != 0) {
         const count = @min(chunk, rest.len);
         const span = trace.zone(@src(), "bedwire encode");
         defer span.end();
         const frame = session.encode(rest[0..count]) catch |err| {
-            if (err == error.NoSpaceLeft and count > 1) {
+            if (count > 1 and (err == error.NoSpaceLeft or err == error.LimitExceeded)) {
                 chunk = count / 2;
                 continue;
             }
@@ -1240,6 +1271,36 @@ pub fn send(session: anytype, sink: anytype, stats: *Stats, comptime counter: st
         stats.bump(messages(counter), 1);
         rest = rest[count..];
     }
+}
+
+test "expanded adapter output splits at the batch byte limit without duplicating packets" {
+    const Receiver = struct {
+        next: u8 = 1,
+
+        fn send(self: *@This(), frame: []const u8) !void {
+            try std.testing.expectEqual(603, frame.len);
+            try std.testing.expectEqual(self.next, frame[frame.len - 1]);
+            self.next += 1;
+        }
+    };
+    var pool: bedwire.BufferPool = try .init(std.testing.allocator, .{
+        .max_frame_bytes = 1024,
+        .max_batch_bytes = 1024,
+        .max_packet_bytes = 1024,
+    }, .{ .rx_slots = 1, .tx_slots = 1 });
+    defer pool.deinit();
+    var session: bedwire.Session = try .init(.server, .{ .pool = &pool, .policy = session_policy });
+    defer session.deinit();
+    session.state = .in_game;
+    var packets: [2][601]u8 = @splat(@splat(0));
+    for (&packets, 1..) |*packet, i| {
+        @memcpy(packet[0..2], "\xfc\x07"); // Unknown packet 1020
+        packet[600] = @intCast(i);
+    }
+    var receiver: Receiver = .{};
+    var stats: Stats = .{};
+    try send(&session, &receiver, &stats, .bytes_to_player, &.{ &packets[0], &packets[1] });
+    try std.testing.expectEqual(2, stats.messages_to_player);
 }
 
 fn messages(comptime bytes: std.meta.FieldEnum(Stats)) std.meta.FieldEnum(Stats) {

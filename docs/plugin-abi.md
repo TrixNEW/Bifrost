@@ -462,8 +462,8 @@ its older session, which sees `PLAYER_DISCONNECTED` as usual.
 
 API revision 11 lets a plugin admit clients of one more protocol. Declare `BIFROST_CAPABILITY_PROTOCOLS` and call
 `register_protocol` inside init with a `bifrost_protocol_adapter`: the protocol number, the flags that describe its
-session, and `open`, `close` and `translate`. Bifrost copies the struct. It needs managed mode, and a protocol can
-have one adapter.
+session, and `open`, `close` and `translate`. Bifrost copies the struct. Adapters require managed mode.
+Protocol zero is reserved, and each protocol can have one adapter.
 
 Bifrost keeps doing everything it does for a native session: framing, compression, encryption, login verification,
 limits, transfers and plugin hooks. All of that, and every other plugin, only ever sees native packets. The adapter
@@ -477,9 +477,11 @@ sits at the edge of the player's connection:
 `translate` returns `PASS` to forward the input unchanged, `HANDLED` to forward only what it committed (nothing
 drops the packet) or `FAIL` to end the session. To emit a packet, `reserve` its largest possible size, write the
 whole packet with its header into the returned memory and `commit` the length used. `reserve` returns `NULL` past
-`max_packet_bytes` or once a call has committed twice `max_batch_bytes`. The sink and the input are only valid
-during the call. Callbacks for one session never overlap and run on its worker; `state` from `open` comes back in
-each call and in `close`, which runs once per successful `open`, also when the login later fails.
+`max_packet_bytes` or if the output for this batch would exceed twice `max_batch_bytes` or twice
+`max_packets_per_batch` across both targets. A new reservation cancels any uncommitted one. The sink and the
+input are only valid during the call. Callbacks for one session never overlap and run on its worker.
+Bifrost passes the `state` from `open` to each translation and to `close`. It calls `close` once per successful
+`open`, even if login later fails.
 
 The flags tell Bifrost how the session starts, since that happens before any packet can be translated:
 
@@ -493,7 +495,8 @@ The flags tell Bifrost how the session starts, since that happens before any pac
 The packets the session layer reads itself must keep their native IDs and leading fields in the adapter's protocol:
 Login, PlayStatus, both handshakes, Disconnect, the resource pack packets, StartGame's two actor IDs,
 RequestChunkRadius's ID, ClientCacheStatus's ID and SetLocalPlayerAsInitialised. `raknet_version` adds a RakNet
-version to the RakNet listener. `player_protocol` reports a player's protocol from any thread, and the native one
+version to the RakNet listener. The listener accepts up to seven distinct additional versions and fails to start
+if plugins request more. `player_protocol` reports a player's protocol from any thread, and the native one
 for everyone else. Sessions with an adapter never use the opaque relay; native sessions are untouched apart from one
 null check per batch. The counters `adapted_sessions_total` and `adapter_failures_total` are in the metrics.
 

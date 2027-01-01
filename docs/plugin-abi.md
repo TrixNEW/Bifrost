@@ -315,10 +315,11 @@ Only fields whose `available` bit is set are meaningful. An unset bit means unav
 | availability bit | meaning |
 |---|---|
 | `QUEUES` | `mtu` (1200), `queued_bytes` waiting in the data channels to that peer, and the receive queue's high-water message count in `queued_packets_high_water` |
+| `RTT`, `RELIABILITY`, `LOSS_ESTIMATE` | RakNet only: smoothed round trip, retransmission timeout, acknowledged, lost and resent datagrams, ACK and NACK records, recovery and ordering queues, congestion window, and lost datagrams per million sent |
 | `RATES` | messages and bytes per second each way over `rate_interval_ms`, sampled on demand, backend target only |
 
 NetherNet runs over SCTP inside libdatachannel, whose API exposes no round trip, retransmission or loss counters,
-so `RTT`, `RELIABILITY` and `LOSS_ESTIMATE` stay unset on both legs, as do jitter, duplicate, out-of-order and
+so `RTT`, `RELIABILITY` and `LOSS_ESTIMATE` stay unset on NetherNet legs, as do jitter, duplicate, out-of-order and
 anomaly counts. Their fields are left zero and their bits unset; Bifrost does not synthesize them from unrelated
 counters. The bit values and the struct layout are unchanged, so older plugins keep working and simply see fewer bits.
 

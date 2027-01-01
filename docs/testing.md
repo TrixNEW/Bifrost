@@ -2,7 +2,7 @@
 
 | command | runs |
 |---|---|
-| `zig build test` | unit and integration tests, in-process players and backends over real NetherNet connections |
+| `zig build test` | unit and integration tests, in-process players and backends over real NetherNet and RakNet connections |
 | `zig build bench-test` | benchmark accounting and cleanup |
 | `zig build stress -Doptimize=ReleaseSafe` | the integration tests again, never from cache; `-Dsoak=N` repeats the churn tests |
 | `zig build fuzz-test --fuzz=1M` | Linux only, native packet decoding and injection validation |

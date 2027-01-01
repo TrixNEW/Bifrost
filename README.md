@@ -2,12 +2,13 @@
 
 A high-performance Minecraft: Bedrock Edition proxy written in Zig, built for fast networking, low overhead, and extensibility.
 
-Bifrost uses [NetherNet](https://github.com/Bedrock-Phanatics/nethernet-zig) and [Bedwire](https://github.com/Bedrock-Phanatics/bedwire) to handle Bedrock connections over WebRTC.
+Bifrost uses [NetherNet](https://github.com/Bedrock-Phanatics/nethernet-zig) and [Bedwire](https://github.com/Bedrock-Phanatics/bedwire) to handle Bedrock connections over WebRTC, and [RakNet](https://github.com/Bedrock-Phanatics/raknet-zig) for players and backends that need it.
 
 ## Features
 
 - **Xbox-verified logins** - Checks every login against Microsoft's keys and logs in to trusting backends on the player's behalf.
 - **Routing** - Join pools, fallbacks, capacity limits and draining, with health checks.
+- **RakNet and NetherNet** - Either one for players, either one for each backend, in any mix.
 - **Seamless transfers** - Switch servers without reconnecting.
 - **Native plugins** - Zig, C, or C++23 with a thin header-only wrapper.
 - **Operations** - Console commands, Prometheus metrics and categorized logs.

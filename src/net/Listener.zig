@@ -1,14 +1,11 @@
 const std = @import("std");
 const nethernet = @import("nethernet");
 const NetherNet = @import("NetherNet.zig");
+const Peer = @import("Peer.zig");
 
 const Listener = @This();
 
-pub const Sink = struct {
-    context: *anyopaque,
-    /// Takes ownership of the connection.
-    accept: *const fn (*anyopaque, *NetherNet.Connection) void,
-};
+pub const Sink = @import("RakNet.zig").Sink;
 
 pub const Status = nethernet.EndpointStatusProvider;
 pub const ServerStatus = nethernet.EndpointServerStatus;
@@ -77,6 +74,6 @@ fn run(self: *Listener) void {
     while (true) {
         // Only shutdown ends this: the queue closing or the task being canceled
         const connection = self.endpoint.accept() catch return;
-        self.sink.accept(self.sink.context, connection);
+        self.sink.accept(self.sink.context, .init(connection));
     }
 }

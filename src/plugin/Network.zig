@@ -1,9 +1,11 @@
 const std = @import("std");
 const Peer = @import("../net/Peer.zig");
+const RakNet = @import("../net/RakNet.zig");
 const abi = @import("abi.zig");
 
 // libdatachannel's C API has no SCTP round trip or loss counters, so only queues and rates are reported
 pub fn snapshot(peer: *Peer, now_ms: u64) abi.NetworkStats {
+    if (peer.connection == .raknet) return raknet(peer.connection.raknet, now_ms);
     const native = peer.connection == .nethernet;
     return .{
         .mtu = if (native) 1200 else 0,
@@ -11,6 +13,36 @@ pub fn snapshot(peer: *Peer, now_ms: u64) abi.NetworkStats {
         .sampled_at_ms = now_ms,
         .queued_bytes = peer.buffered(),
         .queued_packets_high_water = if (native) peer.connection.nethernet.callbackStats().queue_high_water_entries else 0,
+    };
+}
+
+fn raknet(connection: *RakNet.Connection, now_ms: u64) abi.NetworkStats {
+    const stats = connection.networkStatistics() orelse return .{ .available = 0, .sampled_at_ms = now_ms };
+    const Metric = abi.NetworkMetric;
+    const sent = stats.acknowledged_datagrams +| stats.lost_datagrams;
+    return .{
+        .mtu = stats.mtu,
+        .available = Metric.reliability | Metric.queues | Metric.loss_estimate | if (stats.smoothed_rtt_ms != null) Metric.rtt else 0,
+        .sampled_at_ms = now_ms,
+        .rtt_ms = stats.smoothed_rtt_ms orelse 0,
+        .loss_estimate_ppm = if (sent == 0) 0 else @intCast(@as(u128, stats.lost_datagrams) * 1_000_000 / sent),
+        .retransmission_timeout_ms = stats.retransmission_timeout_ms,
+        .acknowledged_datagrams = stats.acknowledged_datagrams,
+        .lost_datagrams = stats.lost_datagrams,
+        .retransmitted_datagrams = stats.retransmitted_datagrams,
+        .ack_records_received = stats.ack_records_received,
+        .nack_records_received = stats.nack_records_received,
+        .ack_records_sent = stats.ack_records_sent,
+        .nack_records_sent = stats.nack_records_sent,
+        .queued_packets = stats.queued_packets,
+        .queued_bytes = stats.queued_payload_bytes,
+        .queued_packets_high_water = stats.queued_packets_high_water,
+        .recovery_packets = stats.recovery_packets,
+        .recovery_bytes = stats.recovery_payload_bytes,
+        .ordered_packets = stats.ordered_packets,
+        .ordered_bytes = stats.ordered_payload_bytes,
+        .in_flight_bytes = stats.in_flight_bytes,
+        .congestion_window_bytes = stats.congestion_window_bytes,
     };
 }
 

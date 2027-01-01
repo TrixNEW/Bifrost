@@ -42,12 +42,16 @@ fn sendFrame(session: anytype, client: *net.Server.Client, packets: []const []co
     try client.send(frame.bytes);
 }
 
+// Nothing expensive happens in a RakNet handshake, so one that got lost shows quickly
+const raknet_dial_ms = 2_000;
+
 pub const Player = struct {
     io: std.Io,
     connection: *net.Connection,
     pool: *bedwire.BufferPool,
     session: bedwire.Session,
     key: Ecdsa.KeyPair,
+    transport: net.Transport = .nethernet,
     timeout_ms: i64 = 5_000,
     game_packets: std.ArrayList([]u8) = .empty,
     kinds: std.ArrayList(protocol.PacketKind) = .empty,
@@ -63,6 +67,10 @@ pub const Player = struct {
     }
 
     pub fn connectWithLimits(io: std.Io, address: IpAddress, seed: u16, player_limits: bedwire.Limits) !*Player {
+        return connectOver(.nethernet, io, address, seed, player_limits);
+    }
+
+    pub fn connectOver(transport: net.Transport, io: std.Io, address: IpAddress, seed: u16, player_limits: bedwire.Limits) !*Player {
         const self = try gpa.create(Player);
         errdefer gpa.destroy(self);
         const pool = try gpa.create(bedwire.BufferPool);
@@ -76,9 +84,13 @@ pub const Player = struct {
         };
         self.* = .{
             .io = io,
-            .connection = try fixtures.dialAs(io, address, key),
+            .connection = switch (transport) {
+                .nethernet => try fixtures.dialAs(io, address, key),
+                .raknet => try net.dialRakNet(gpa, io, address, raknet_dial_ms),
+            },
+            .transport = transport,
             .pool = pool,
-            .session = try .init(.client, .{ .pool = pool, .policy = bifrost.Managed.session_policy, .protocol_version = Current.protocol_number }),
+            .session = try .init(.client, .{ .pool = pool, .policy = bifrost.Managed.sessionPolicy(if (transport == .raknet) .bedrock else .transport), .protocol_version = Current.protocol_number }),
             .key = key,
         };
         return self;
@@ -102,7 +114,22 @@ pub const Player = struct {
     pub fn login(self: *Player, name: []const u8, xuid: []const u8) !void {
         try self.settings(@intCast(Current.protocol_number));
         try self.sendLogin(name, xuid, self.key);
+        if (self.transport == .raknet) try self.encrypt(self.key);
         try self.awaitLoginStatus();
+    }
+
+    /// Answers the proxy's encryption handshake with the key the Login named, or with one that can't be right.
+    pub fn encrypt(self: *Player, key: Ecdsa.KeyPair) !void {
+        {
+            var packets = try self.receive();
+            defer packets.deinit();
+            const packet = packets.next() orelse return error.NoPacket;
+            if (packet.kind != .server_to_client_handshake) return error.UnexpectedPacket;
+            try self.session.acceptServerHandshakePacket(gpa, packet, key.secret_key);
+        }
+        var buffer: [8]u8 = undefined;
+        try self.send(&.{try typedPacket(&buffer, .{ .client_to_server_handshake = .{} })});
+        try self.session.advance(.resource_packs);
     }
 
     pub fn settings(self: *Player, version: i32) !void {
@@ -315,18 +342,24 @@ pub const Backend = struct {
         carrier: *net.Server.Client,
     };
 
+    pub const Over = enum { nethernet, raknet, raknet_plain };
+    pub const torrent_messages = 64;
     pub const pack_chunk_bytes = 64 * 1024;
     pub const Mode = enum { normal, silent_login, kick_login, silent_stack, kick_packs, welcome, flood, chatter, spawn_first, early_start, double_stack, kick_on_sub_chunk };
     pub const scene_entities = 200;
 
     io: std.Io,
     server: net.Server = undefined,
+    over: Over = .nethernet,
+    // Signs the encryption handshake over RakNet
+    key: Ecdsa.KeyPair,
     pool: *bedwire.BufferPool,
     trusted: Ecdsa.PublicKey,
     task: ?std.Io.Future(void) = null,
     stopping: std.atomic.Value(bool) = .init(false),
     connections: std.ArrayList(*Connection) = .empty,
     logins: std.atomic.Value(u32) = .init(0),
+    handshakes: std.atomic.Value(u32) = .init(0),
     echoes: std.atomic.Value(u32) = .init(0),
     admitted: std.atomic.Value(u32) = .init(0),
     chunk_requests: std.atomic.Value(u32) = .init(0),
@@ -437,6 +470,10 @@ pub const Backend = struct {
 
     // Set before the poll task starts, which reads them
     pub fn startAs(self: *Backend, io: std.Io, trusted: Ecdsa.PublicKey, mode: Mode, content: sample.Content) !void {
+        return self.startOver(.nethernet, io, trusted, mode, content);
+    }
+
+    pub fn startOver(self: *Backend, over: Over, io: std.Io, trusted: Ecdsa.PublicKey, mode: Mode, content: sample.Content) !void {
         const pool = try gpa.create(bedwire.BufferPool);
         errdefer gpa.destroy(pool);
         pool.* = try .init(gpa, limits, .{ .rx_slots = 4, .tx_slots = 4 });
@@ -444,13 +481,21 @@ pub const Backend = struct {
         self.* = .{
             .io = io,
             .pool = pool,
+            .over = over,
+            .key = try proxyKey(77),
             .trusted = trusted,
             .mode = mode,
             .content = content,
         };
-        try self.server.start(gpa, io, net.loopback, null);
+        if (over == .nethernet) try self.server.start(gpa, io, net.loopback, null) else try self.server.startRakNet(gpa, io, net.loopback, .{ .context = self, .get = serverStatus });
         errdefer self.server.deinit();
         self.task = try io.concurrent(run, .{self});
+    }
+
+    pub const shown_players: u32 = 37;
+
+    fn serverStatus(_: *anyopaque) bifrost.RakNet.Status {
+        return .{ .name = "backend; one", .protocol = 1, .version = "1", .level = "test", .players = shown_players, .max_players = 100, .game_type = 0 };
     }
 
     pub fn deinit(self: *Backend) void {
@@ -566,7 +611,11 @@ pub const Backend = struct {
         const connection = try gpa.create(Connection);
         errdefer gpa.destroy(connection);
         connection.* = .{
-            .session = try Session.init(.server, .{ .pool = self.pool, .policy = bifrost.Managed.session_policy, .features = bifrost.Managed.backend_features, .protocol_version = Current.protocol_number }),
+            .session = try Session.init(.server, .{ .pool = self.pool, .policy = bifrost.Managed.sessionPolicy(switch (self.over) {
+                .nethernet => .transport,
+                .raknet => .bedrock,
+                .raknet_plain => .none,
+            }), .features = bifrost.Managed.backend_features, .protocol_version = Current.protocol_number }),
             .carrier = client,
         };
         self.connections.appendAssumeCapacity(connection);
@@ -596,11 +645,21 @@ pub const Backend = struct {
         try self.handle(connection, client, frame);
     }
 
+    fn encrypt(self: *Backend, connection: *Connection) !void {
+        const salt: [16]u8 = @splat(7);
+        const token = try bedwire.auth.login.serverHandshake(gpa, self.key, salt, limits);
+        defer gpa.free(token);
+        const buffer = try gpa.alloc(u8, token.len + 16);
+        defer gpa.free(buffer);
+        try sendFrame(&connection.session, connection.carrier, &.{try typedPacket(buffer, .{ .server_to_client_handshake = .{ .handshake_web_token = token } })});
+        try connection.session.installServerCrypto(self.key.secret_key, salt);
+    }
+
     fn admit(self: *Backend, connection: *Connection) !void {
         const session = &connection.session;
         const carrier = connection.carrier;
         var buffer: [64]u8 = undefined;
-        // NetherNet has no encryption handshake, the login is done
+        // Without an encryption handshake the login is done already
         try session.advance(.resource_packs);
         _ = self.admitted.fetchAdd(1, .release);
         const status = try typedPacket(&buffer, .{ .play_status = .{ .status = .loginsuccess } });
@@ -668,6 +727,16 @@ pub const Backend = struct {
             }
             // A redirect in this batch must reach the proxy before the disconnect.
             if (std.mem.endsWith(u8, packet.bytes, "kick")) return carrier.connection.shutdown();
+            // Random, so compression can't shrink it
+            if (std.mem.endsWith(u8, packet.bytes, "torrent")) {
+                const payload = try gpa.alloc(u8, 64 * 1024);
+                defer gpa.free(payload);
+                self.io.random(payload);
+                const storage = try gpa.alloc(u8, payload.len + 8);
+                defer gpa.free(storage);
+                for (0..torrent_messages) |_| try sendFrame(session, carrier, &.{try rawPacket(storage, game_packet_id, payload)});
+                continue;
+            }
             if (std.mem.endsWith(u8, packet.bytes, "scene")) {
                 try sendScene(connection);
                 continue;
@@ -734,6 +803,10 @@ pub const Backend = struct {
                     self.held_login = connection;
                     return;
                 }
+                if (self.over == .raknet) try self.encrypt(connection) else try self.admit(connection);
+            },
+            .client_to_server_handshake => {
+                _ = self.handshakes.fetchAdd(1, .release);
                 try self.admit(connection);
             },
             .resource_pack_client_response => {

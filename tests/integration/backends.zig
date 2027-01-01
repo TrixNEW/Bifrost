@@ -95,7 +95,7 @@ test "backend hostname resolves on zio and private ICE bypasses a silent public 
     const connection = try private.dial(&backend);
     defer connection.destroy();
     try connection.send("private echo", .reliable);
-    const message = (try net.receive(connection, 4_000)) orelse return error.NoMessage;
+    const message = (try net.receiveNative(connection, 4_000)) orelse return error.NoMessage;
     try std.testing.expectEqualStrings("private echo", message.data);
 }
 

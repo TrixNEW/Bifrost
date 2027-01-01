@@ -9,6 +9,7 @@ const Context = struct {
     bedwire: *std.Build.Module,
     protocol: *std.Build.Module,
     zio: *std.Build.Module,
+    raknet: *std.Build.Module,
     native_prefix: []const u8,
     sanitize_thread: bool,
     libdeflate: bool,
@@ -66,6 +67,7 @@ pub fn build(b: *std.Build) void {
         .bedwire = undefined,
         .protocol = undefined,
         .zio = undefined,
+        .raknet = undefined,
         .native_prefix = b.option([]const u8, "native-prefix", "Where tools/setup-native installed libdatachannel") orelse
             (b.root.joinString(b.allocator, ".deps/native") catch @panic("out of memory")),
         .sanitize_thread = b.option(bool, "sanitize-thread", "Instrument Bifrost and nethernet with TSan, see tools/tsan.sh") orelse false,
@@ -93,12 +95,14 @@ pub fn build(b: *std.Build) void {
     ctx.bedwire = b.dependency("bedwire", .{ .target = ctx.target, .optimize = ctx.optimize, .libdeflate = ctx.libdeflate }).module("bedwire");
     ctx.protocol = ctx.dependency("bedrock_protocol", "bedrock_protocol");
     ctx.zio = ctx.dependency("zio", "zio");
+    ctx.raknet = ctx.dependency("raknet", "raknet");
     ctx.bifrost = b.addModule("bifrost", .{
         .root_source_file = b.path("src/root.zig"),
         .target = ctx.target,
         .optimize = ctx.optimize,
         .imports = &.{
             .{ .name = "nethernet", .module = ctx.nethernet },
+            .{ .name = "raknet", .module = ctx.raknet },
             .{ .name = "zio", .module = ctx.zio },
             .{ .name = "toml", .module = ctx.dependency("toml", "toml") },
             .{ .name = "bedwire", .module = ctx.bedwire },
@@ -357,7 +361,7 @@ fn addBench(ctx: Context, packet_filter: *std.Build.Step.Compile) void {
         .{ .name = "bench_options", .module = options.createModule() },
         .{ .name = "zio", .module = ctx.zio },
         .{ .name = "sample", .module = ctx.module("tests/support/sample.zig", &.{ .{ .name = "bedwire", .module = ctx.bedwire }, .{ .name = "bedrock_protocol", .module = ctx.protocol } }) },
-        .{ .name = "net", .module = ctx.module("tests/support/net.zig", &.{.{ .name = "nethernet", .module = ctx.nethernet }}) },
+        .{ .name = "net", .module = ctx.module("tests/support/net.zig", &.{ .{ .name = "nethernet", .module = ctx.nethernet }, .{ .name = "bifrost", .module = ctx.bifrost } }) },
     };
     // The driver keeps the default scheduler so only the proxy under test changes
     const driver = benchExe(ctx, "bifrost-bench", imports, "pinned");

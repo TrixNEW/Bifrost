@@ -198,6 +198,19 @@ if it shows plain text, and `timestamps = false` when something else already sta
 colors. Each start moves the previous log to `<file>.1`, and so does reaching `file_max_mb`, so the two files
 never take more than twice that.
 
+## RakNet players
+
+```toml
+[raknet]
+bind = "0.0.0.0:19132"
+```
+
+takes players over RakNet beside NetherNet, with the same routing, limits and transfers. NetherNet's signaling is
+TCP and RakNet is UDP, so both can use port 19132; keep that port out of `[nethernet] port_min` to `port_max`. It
+needs the managed setup above: the player's login is verified first, then Bedrock's encryption handshake proves they
+hold its key, so a captured login is useless here too. Only the Minecraft version Bifrost speaks can join, on either
+transport.
+
 ## Other modes
 
 | setup | use it for | what Quark sees |

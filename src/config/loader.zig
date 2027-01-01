@@ -99,8 +99,13 @@ pub fn parse(gpa: std.mem.Allocator, source: []const u8, diag: *Diagnostic) Erro
     }
     if (config.shutdownNotice() != null and config.session_mode != .managed)
         return fail(diag, .{ .section = "session", .name = "shutdown_notice" }, "needs mode = \"managed\"", .{});
+    if (config.session_mode != .managed) {
+        if (config.raknet_bind != null) return fail(diag, .{ .section = "raknet", .name = "bind" }, "RakNet players require managed sessions", .{});
+        for (config.backends(), 0..) |*backend, i| if (backend.transport == .raknet)
+            return fail(diag, .{ .section = "backend", .index = i, .name = "transport" }, "RakNet requires managed sessions", .{});
+    }
     if (config.usesIris()) for (config.backends(), 0..) |*backend, i| {
-        if (backend.transport != .nethernet and config.session_mode != .managed)
+        if (backend.transport.isIris() and config.session_mode != .managed)
             return fail(diag, .{ .section = "backend", .index = i, .name = "transport" }, "Iris requires managed sessions", .{});
         if (backend.identity_key == null)
             return fail(diag, .{ .section = "backend", .index = i, .name = "identity_key" }, "all backends must be pinned when using Iris", .{});
@@ -135,6 +140,8 @@ fn readRoot(config: *Config, root: *const toml.Table, diag: *Diagnostic) Error!v
             }
         } else if (eql(name, "nethernet")) {
             try readNetherNet(config, try table(diag, key, value), diag);
+        } else if (eql(name, "raknet")) {
+            try readRakNet(config, try table(diag, key, value), diag);
         } else if (eql(name, "plugins")) {
             try readPlugins(config, try table(diag, key, value), diag);
         } else if (eql(name, "logging")) {
@@ -387,6 +394,19 @@ fn readNetherNet(config: *Config, section: *const toml.Table, diag: *Diagnostic)
     }
 }
 
+fn readRakNet(config: *Config, section: *const toml.Table, diag: *Diagnostic) Error!void {
+    var it = section.iterator();
+    while (it.next()) |entry| {
+        const key: Key = .{ .section = "raknet", .name = entry.key_ptr.* };
+        const value = entry.value_ptr.*;
+        if (eql(key.name.?, "bind")) {
+            config.raknet_bind = try address(diag, key, value, false);
+        } else if (eql(key.name.?, "max_handshakes_per_second_per_ip")) {
+            config.raknet_handshakes_per_second_per_ip = try integer(u32, diag, key, value, 1, 100_000);
+        } else return fail(diag, key, "unknown key", .{});
+    }
+}
+
 fn readHealth(config: *Config, section: *const toml.Table, diag: *Diagnostic) Error!void {
     var it = section.iterator();
     while (it.next()) |entry| {
@@ -464,6 +484,7 @@ fn readBackend(config: *Config, section: *const toml.Table, index: usize, diag: 
     var name: ?[]const u8 = null;
     var max_players: u32 = 0;
     var draining = false;
+    var encryption: ?bool = null;
     var identity_key: @FieldType(Backend, "identity_key") = null;
     var transport: Backend.Transport = .nethernet;
     var path: ?[]const u8 = null;
@@ -485,7 +506,7 @@ fn readBackend(config: *Config, section: *const toml.Table, index: usize, diag: 
             name = try string(diag, key, value);
         } else if (eql(key.name.?, "transport")) {
             transport = std.meta.stringToEnum(Backend.Transport, try string(diag, key, value)) orelse
-                return fail(diag, key, "expected nethernet, iris_unix or iris_tls", .{});
+                return fail(diag, key, "expected nethernet, raknet, iris_unix or iris_tls", .{});
         } else if (eql(key.name.?, "iris_path")) {
             path = try string(diag, key, value);
         } else if (eql(key.name.?, "iris_ca")) {
@@ -507,6 +528,9 @@ fn readBackend(config: *Config, section: *const toml.Table, index: usize, diag: 
         } else if (eql(key.name.?, "draining")) {
             if (value != .boolean) return fail(diag, key, "expected true or false", .{});
             draining = value.boolean;
+        } else if (eql(key.name.?, "encryption")) {
+            if (value != .boolean) return fail(diag, key, "expected true or false", .{});
+            encryption = value.boolean;
         } else return fail(diag, key, "unknown key", .{});
     }
     const key: Key = .{ .section = "backend", .index = index, .name = "address" };
@@ -527,7 +551,13 @@ fn readBackend(config: *Config, section: *const toml.Table, index: usize, diag: 
     if (transport != .iris_unix and path != null) return fail(diag, mode, "iris_path requires iris_unix", .{});
     if (transport != .iris_tls and (ca != null or cert != null or private_key != null or pin != null))
         return fail(diag, mode, "Iris TLS options require iris_tls", .{});
-    if (transport == .nethernet) return;
+    if (encryption) |enabled| {
+        const encryption_key: Key = .{ .section = "backend", .index = index, .name = "encryption" };
+        if (transport != .raknet) return fail(diag, encryption_key, "only RakNet backends have this setting", .{});
+        if (!enabled and identity_key != null) return fail(diag, encryption_key, "a pinned identity_key can only be checked with encryption", .{});
+        added.encryption = enabled;
+    }
+    if (!transport.isIris()) return;
     if (@import("builtin").os.tag != .linux) return fail(diag, mode, "Iris requires Linux", .{});
     if (identity_key == null) return fail(diag, mode, "Iris requires identity_key", .{});
     if (transport == .iris_unix) {
@@ -744,7 +774,7 @@ test "backend identity keys load as P-384 pins" {
 
 test "Iris requires managed sessions, backend identity and matching transport options" {
     const backend = "[[backend]]\naddress = \"127.0.0.1:1\"\n";
-    try expectInvalid(backend ++ "transport = \"iris\"\n", "backend[0].transport: expected nethernet, iris_unix or iris_tls");
+    try expectInvalid(backend ++ "transport = \"iris\"\n", "backend[0].transport: expected nethernet, raknet, iris_unix or iris_tls");
     try expectInvalid(backend ++ "iris_path = \"/tmp/test.sock\"\n", "backend[0].transport: iris_path requires iris_unix");
     try expectInvalid(backend ++ "iris_ca = \"ca.pem\"\n", "backend[0].transport: Iris TLS options require iris_tls");
     const unix = backend ++ "transport = \"iris_unix\"\niris_path = \"/run/quark.sock\"\n";
@@ -777,6 +807,35 @@ test "Iris requires managed sessions, backend identity and matching transport op
     try std.testing.expectEqualStrings("proxy.pem", first.irisCert());
     try std.testing.expectEqualStrings("proxy.key", first.irisKey());
     try std.testing.expectEqual(@as([32]u8, @splat(0xaa)), first.iris_pin);
+}
+
+test "RakNet requires managed sessions and guards its backend options" {
+    const managed = "[auth]\nmode = \"verify\"\nkeys_file = \"keys.json\"\n[session]\nmode = \"managed\"\nproxy_key_file = \"proxy.key\"\n";
+    const listener = "[raknet]\nbind = \"0.0.0.0:19132\"\nmax_handshakes_per_second_per_ip = 5\n";
+    const backend = "[[backend]]\naddress = \"127.0.0.1:1\"\n";
+    const raknet = backend ++ "transport = \"raknet\"\n";
+    try expectInvalid(listener ++ backend, "raknet.bind: RakNet players require managed sessions");
+    try expectInvalid(raknet, "backend[0].transport: RakNet requires managed sessions");
+    try expectInvalid(managed ++ "[raknet]\nport = 1\n" ++ backend, "raknet.port: unknown key");
+    try expectInvalid(managed ++ "[raknet]\nmax_handshakes_per_second_per_ip = 0\n" ++ backend, "raknet.max_handshakes_per_second_per_ip: must be between 1 and 100000");
+    try expectInvalid(managed ++ backend ++ "encryption = false\n", "backend[0].encryption: only RakNet backends have this setting");
+    try expectInvalid(managed ++ raknet ++ "encryption = 1\n", "backend[0].encryption: expected true or false");
+
+    const pair = try bedwire.crypto.spki.Ecdsa.KeyPair.generateDeterministic(@splat(1));
+    const pinned = try std.fmt.allocPrint(std.testing.allocator, managed ++ raknet ++ "identity_key = \"{s}\"\nencryption = false\n", .{&bedwire.auth.login.encodedPublicKey(pair.public_key)});
+    defer std.testing.allocator.free(pinned);
+    try expectInvalid(pinned, "backend[0].encryption: a pinned identity_key can only be checked with encryption");
+
+    var diag: Diagnostic = .{};
+    const backends = raknet ++ "[[backend]]\naddress = \"127.0.0.1:2\"\ntransport = \"raknet\"\nencryption = false\n[[backend]]\naddress = \"127.0.0.1:3\"\n";
+    const config = try parse(std.testing.allocator, managed ++ listener ++ backends, &diag);
+    try config.validate();
+    try std.testing.expectEqual(@as(u16, 19132), config.raknet_bind.?.getPort());
+    try std.testing.expectEqual(@as(u32, 5), config.raknet_handshakes_per_second_per_ip);
+    try std.testing.expect(config.usesRakNet());
+    try std.testing.expect(config.backends()[0].transport == .raknet and config.backends()[0].encryption);
+    try std.testing.expect(config.backends()[1].transport == .raknet and !config.backends()[1].encryption);
+    try std.testing.expect(config.backends()[2].transport == .nethernet);
 }
 
 test "syntax errors report a position" {

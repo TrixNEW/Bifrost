@@ -201,6 +201,7 @@ pub const Running = struct {
     transport: bifrost.NetherNet,
     proxy: *bifrost.Proxy,
     listener: *bifrost.Listener,
+    raknet: ?*bifrost.RakNet.Listener = null,
     task: std.Io.Future(void),
     stopped: bool = false,
 
@@ -245,12 +246,20 @@ pub const Running = struct {
         errdefer self.proxy.destroy();
         self.listener = try bifrost.Listener.start(allocator, io, &self.transport, proxy_config.bind, .{ .context = self, .accept = adopt }, .{ .max_negotiations = 64, .max_negotiations_per_ip = 64 });
         errdefer self.listener.destroy(allocator);
+        self.raknet = if (proxy_config.raknet_bind) |bind| try .start(allocator, io, bind, .{ .context = self, .accept = adopt }, .{
+            .max_players = proxy_config.max_players,
+            .handshakes_per_second_per_ip = 10_000,
+        }) else null;
+        errdefer if (self.raknet) |raknet| raknet.destroy();
         self.task = try io.concurrent(bifrost.Proxy.run, .{self.proxy});
     }
 
-    fn adopt(context: *anyopaque, connection: *bifrost.NetherNet.Connection) void {
+    fn adopt(context: *anyopaque, arrival: bifrost.Peer) void {
         const self: *Running = @ptrCast(@alignCast(context));
-        self.proxy.adopt(connection) catch connection.destroy();
+        self.proxy.adopt(arrival) catch {
+            var peer = arrival;
+            peer.destroy();
+        };
     }
 
     pub fn stop(self: *Running) void {
@@ -263,12 +272,18 @@ pub const Running = struct {
     pub fn deinit(self: *Running) void {
         self.stop();
         self.listener.destroy(self.allocator);
+        if (self.raknet) |raknet| raknet.stop();
         self.proxy.destroy();
+        if (self.raknet) |raknet| raknet.destroy();
         self.transport.deinit();
     }
 
     pub fn address(self: *const Running) IpAddress {
         return self.listener.localAddress();
+    }
+
+    pub fn raknetAddress(self: *const Running) IpAddress {
+        return self.raknet.?.localAddress();
     }
 
     pub fn stats(self: *const Running) bifrost.Stats {

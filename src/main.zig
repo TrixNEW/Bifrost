@@ -58,11 +58,13 @@ pub fn main(init: std.process.Init) !void {
     };
     if (config.auth == .off) config_log.warn("Auth is off: logins aren't verified, and NetherNet has no Minecraft encryption, so a captured login can be replayed", .{});
     for (config.backends()) |*backend| {
+        if (!backend.encryption)
+            config_log.warn("Backend {s} runs without encryption, so keep the network to {f} private", .{ backend.name(), backend.address });
         const local = switch (backend.address) {
             .ip => |ip| bifrost.Admission.loopback(ip),
             .hostname => false,
         };
-        if (backend.identity_key == null and !local)
+        if (backend.identity_key == null and backend.encryption and !local)
             config_log.warn("Backend {s} has no identity_key, so logins go to whoever answers at {f} without checking it is the backend", .{ backend.name(), backend.address });
     }
 
@@ -109,7 +111,10 @@ pub fn main(init: std.process.Init) !void {
         .verify_signaling = true,
         .console = console,
     }) catch |err| {
-        net_log.err("Can't listen on {f}: {t}{s}", .{ config.bind, err, if (err == error.AddressInUse) " (is another server using the port?)" else "" });
+        if (config.raknet_bind) |raknet_bind|
+            net_log.err("Can't listen on {f} (TCP) and {f} (UDP, RakNet): {t}{s}", .{ config.bind, raknet_bind, err, if (err == error.AddressInUse) " (is another server using a port?)" else "" })
+        else
+            net_log.err("Can't listen on {f}: {t}{s}", .{ config.bind, err, if (err == error.AddressInUse) " (is another server using the port?)" else "" });
         plugins.unload();
         std.process.exit(1);
     };
@@ -120,6 +125,7 @@ pub fn main(init: std.process.Init) !void {
     defer signals.cancel();
 
     net_log.info("NetherNet listening on {f}", .{workers.localAddress()});
+    if (workers.raknetAddress()) |address| net_log.info("RakNet listening on {f}", .{address});
     log.info("Bifrost ready in {f} ({d} worker{s}, {d} backend{s})", .{
         bifrost.log.elapsed(sinceMs(init.io, started)),
         config.workers,

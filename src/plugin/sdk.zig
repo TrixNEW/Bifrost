@@ -183,6 +183,20 @@ pub const Host = struct {
         return stats;
     }
 
+    /// Inside init, with the `protocols` capability declared. The adapter is copied.
+    pub fn registerProtocol(self: Host, adapter: abi.ProtocolAdapter) Error!void {
+        if (!self.raw.has(.register_protocol)) return error.Unsupported;
+        try check(self.raw.register_protocol(self.raw.context, &adapter));
+    }
+
+    /// The protocol the player's client speaks, from any thread.
+    pub fn playerProtocol(self: Host, player: Player) Error!u32 {
+        if (!self.raw.has(.player_protocol)) return error.Unsupported;
+        var protocol: u32 = 0;
+        try check(self.raw.player_protocol(self.raw.context, player, &protocol));
+        return protocol;
+    }
+
     pub fn findPlayer(self: Host, name_or_xuid: []const u8) Error!Player {
         if (!self.raw.has(.find_player)) return error.Unsupported;
         var player: Player = .{};

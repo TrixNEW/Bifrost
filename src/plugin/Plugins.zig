@@ -163,6 +163,9 @@ loaded: std.ArrayList(*Loaded) = .empty,
 subscribers: [abi.EventKind.count]std.ArrayList(Subscriber) = @splat(.empty),
 pending: std.ArrayList(Pending) = .empty,
 pending_packets: std.ArrayList(Packets.Registration) = .empty,
+pending_adapters: std.ArrayList(abi.ProtocolAdapter) = .empty,
+// Only grows while plugins load, before any worker reads it
+adapters: std.ArrayList(abi.ProtocolAdapter) = .empty,
 registrations: std.ArrayList(Packets.Registration) = .empty,
 tables: [2]Packets.Table = .{ .{}, .{} },
 initializing: std.atomic.Value(?*Loaded) = .init(null),
@@ -214,6 +217,8 @@ pub fn deinit(self: *Plugins) void {
     self.loaded.deinit(self.gpa);
     self.pending.deinit(self.gpa);
     self.pending_packets.deinit(self.gpa);
+    self.pending_adapters.deinit(self.gpa);
+    self.adapters.deinit(self.gpa);
     self.registrations.deinit(self.gpa);
     self.handles.deinit(self.gpa);
 }
@@ -247,10 +252,12 @@ pub fn load(self: *Plugins, entry: abi.InitFn, library: ?Library, manifest: ?*co
 
     self.pending.clearRetainingCapacity();
     self.pending_packets.clearRetainingCapacity();
+    self.pending_adapters.clearRetainingCapacity();
     self.pending_commands.clearRetainingCapacity();
     defer {
         self.pending.clearRetainingCapacity();
         self.pending_packets.clearRetainingCapacity();
+        self.pending_adapters.clearRetainingCapacity();
         self.pending_commands.clearRetainingCapacity();
     }
     self.initializing.store(loaded, .release);
@@ -318,6 +325,8 @@ pub fn load(self: *Plugins, entry: abi.InitFn, library: ?Library, manifest: ?*co
         "PACKETS"
     else if (self.pending_commands.items.len != 0 and !caps.commands)
         "COMMANDS"
+    else if (self.pending_adapters.items.len != 0 and !caps.protocols)
+        "PROTOCOLS"
     else
         null;
     if (undeclared) |capability| {
@@ -336,7 +345,9 @@ pub fn load(self: *Plugins, entry: abi.InitFn, library: ?Library, manifest: ?*co
         name.* = try self.gpa.dupe(u8, item.name[0..item.len]);
         named += 1;
     }
+    try self.adapters.ensureUnusedCapacity(self.gpa, self.pending_adapters.items.len);
     if (self.pending_packets.items.len != 0) try self.addPacketHooks(loaded);
+    self.adapters.appendSliceAssumeCapacity(self.pending_adapters.items);
     for (self.pending_commands.items, names) |item, name| self.commands.putAssumeCapacityNoClobber(name, item.command);
     for (self.pending.items) |item| self.subscribers[@backingInt(item.kind)].appendAssumeCapacity(item.subscriber);
     if (caps.admission) {
@@ -353,6 +364,30 @@ pub fn load(self: *Plugins, entry: abi.InitFn, library: ?Library, manifest: ?*co
     loaded.ready.store(true, .release);
     Log.named(.info, meta.name(), "Loaded v{s}", .{meta.version()});
     if (meta.package.len != 0) Log.named(.debug, meta.name(), "Loaded from {s}: {s}", .{ meta.package, meta.description() });
+}
+
+/// The adapter a plugin registered for `protocol`. The pointer stays valid until the plugins unload.
+pub fn adapter(self: *const Plugins, protocol: u32) ?*const abi.ProtocolAdapter {
+    for (self.adapters.items) |*item| if (item.protocol == protocol) return item;
+    return null;
+}
+
+/// The RakNet versions the adapters ask for, without repeats and without the current one.
+pub fn raknetVersions(self: *const Plugins, buffer: []u8) ![]u8 {
+    var count: usize = 0;
+    for (self.adapters.items) |item| {
+        const version: u8 = @intCast(item.raknet_version);
+        if (version == 0 or version == 11 or std.mem.findScalar(u8, buffer[0..count], version) != null) continue;
+        if (count == buffer.len) return error.TooManyRakNetVersions;
+        buffer[count] = version;
+        count += 1;
+    }
+    return buffer[0..count];
+}
+
+pub fn hasLoginFirstAdapter(self: *const Plugins) bool {
+    // Registration currently requires login_first.
+    return self.adapters.items.len != 0;
 }
 
 pub fn metadata(self: *const Plugins, index: usize) *const Metadata {

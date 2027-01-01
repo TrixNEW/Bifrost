@@ -24,6 +24,7 @@ test {
     _ = @import("integration/keys.zig");
     _ = @import("integration/quark.zig");
     _ = @import("integration/raknet.zig");
+    _ = @import("integration/adapter.zig");
 }
 
 test "the shipped config parses" {

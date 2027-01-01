@@ -512,6 +512,10 @@ test "the C header matches the Zig ABI" {
         .{ abi.PlayerInfo, header.bifrost_player_info },
         .{ abi.PlayerAccount, header.bifrost_player_account },
         .{ abi.SecurityStats, header.bifrost_security_stats },
+        .{ abi.ProtocolSession, header.bifrost_protocol_session },
+        .{ abi.PacketSink, header.bifrost_packet_sink },
+        .{ abi.Translation, header.bifrost_translation },
+        .{ abi.ProtocolAdapter, header.bifrost_protocol_adapter },
         .{ abi.LoginHints, header.bifrost_login_hints },
         .{ abi.NetworkStats, header.bifrost_network_stats },
         .{ abi.Vec3, header.bifrost_vec3 },
@@ -537,6 +541,7 @@ test "the C header matches the Zig ABI" {
     try expectConstants(abi.PacketAction, "BIFROST_PACKET_");
     try expectConstants(abi.PacketType, "BIFROST_PACKET_TYPE_");
     try expectConstants(abi.PacketTarget, "BIFROST_PACKET_TO_");
+    try expectConstants(abi.TranslateResult, "BIFROST_TRANSLATE_");
     try expectConstants(abi.TextType, "BIFROST_TEXT_");
     try expectConstants(abi.CommandPermission, "BIFROST_PERMISSION_");
     try expectConstants(abi.ConnectionState, "BIFROST_CONNECTION_");
@@ -570,7 +575,8 @@ test "the C header matches the Zig ABI" {
         try std.testing.expectEqual(@as(u64, @bitCast(capability)), @field(header, name));
     }
     try std.testing.expectEqual(@as(u64, @bitCast(abi.Capabilities.supported)), header.BIFROST_CAPABILITY_EVENTS | header.BIFROST_CAPABILITY_COMMANDS |
-        header.BIFROST_CAPABILITY_PACKETS | header.BIFROST_CAPABILITY_TASKS | header.BIFROST_CAPABILITY_GAMEPLAY | header.BIFROST_CAPABILITY_ENTITIES | header.BIFROST_CAPABILITY_ADMISSION);
+        header.BIFROST_CAPABILITY_PACKETS | header.BIFROST_CAPABILITY_TASKS | header.BIFROST_CAPABILITY_GAMEPLAY | header.BIFROST_CAPABILITY_ENTITIES | header.BIFROST_CAPABILITY_ADMISSION |
+        header.BIFROST_CAPABILITY_PROTOCOLS);
 }
 
 fn expectFlags(comptime Flags: type, comptime prefix: []const u8) !void {

@@ -16,8 +16,8 @@
             .hash = "nethernet-1.14.0-dprTqMyPDgAH7KfU5_Qu3GpmS3FoC3_TP8visrIyhHVF",
         },
         .raknet = .{
-            .url = "git+https://github.com/kittenlord137/raknet-zig#6ade4b959aa3b28b0a1f899e10ca8762ed0699e4",
-            .hash = "zig_raknet-0.4.0-1HPoU9YBEAD5cJVh3XbZo7gNHyTEPbVEV0srZ766ViNx",
+            .url = "git+https://github.com/kittenlord137/raknet-zig#0bafb24daff09c64099e89f0b6e0d3b6ecbb8c55",
+            .hash = "zig_raknet-0.4.0-1HPoUyoSEABQ8Kwk-2N_r-0dIeZ-3sWtxw_oiRaUtQf8",
         },
         .bedwire = .{
             .url = "git+https://github.com/Bedrock-Phanatics/bedwire#1348ecf57c5503aaab43a8f1975d40bae6cb8240",

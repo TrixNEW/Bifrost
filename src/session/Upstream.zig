@@ -43,8 +43,9 @@ pub fn connected(self: *Upstream, ctx: Context) !void {
     // Which transport the backend uses is only known now, and nothing went through the session yet
     const security = ctx.backend.security();
     if (security != .transport) {
+        const session = try open(ctx.shared, security);
         self.session.deinit();
-        self.session = try open(ctx.shared, security);
+        self.session = session;
     }
     var buffer: [16]u8 = undefined;
     try self.send(ctx, &.{try Managed.encodeTyped(&buffer, .{ .request_network_settings = .{

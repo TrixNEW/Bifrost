@@ -49,10 +49,10 @@ pub const directions: bedwire.Directions = blk: {
     break :blk table;
 };
 
-// NetherNet frames have no 0xfe header, and DTLS stands in for Minecraft's own encryption
 // The Mojang key that signed chains before the current one, which clients of that time may still present
 const previous_mojang_root = "MHYwEAYHKoZIzj0CAQYFK4EEACIDYgAE8ELkixyLcwlZryUQcu1TvPOmI2B7vX83ndnWRUaXm74wFfa5f/lwQNTfrLVHa2PmenpGI6JhIMUJaWZrjmMj90NoKNFSNBuKdm8rYiXsfaz3K36x/1U26HpG0ZxK/V1V";
 
+// NetherNet frames have no 0xfe header, and DTLS stands in for Minecraft's own encryption
 pub const session_policy: bedwire.SessionPolicy = .{ .encryption = .disabled, .batch_header = false, .directions = &directions };
 
 pub fn sessionPolicy(security: Peer.Security) bedwire.SessionPolicy {

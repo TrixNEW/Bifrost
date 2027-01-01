@@ -267,6 +267,20 @@ test "an adapter that can't translate a packet ends that session only" {
     try rig.player.echo("still here");
 }
 
+test "an adapted session still open when the proxy stops is closed before the plugin could be unloaded" {
+    var plugins: bifrost.Plugins = try .init(gpa, &.{}, .{});
+    defer plugins.deinit();
+    var rig: Rig = undefined;
+    try startRig(&rig, &plugins);
+    const old = old: {
+        errdefer rig.deinit();
+        break :old try joinOld(&rig);
+    };
+    defer old.destroy();
+    rig.deinit();
+    try std.testing.expectEqual(1, Old.closed.load(.acquire));
+}
+
 test "a Login for a protocol nobody adapts, or from a chain with another root, is refused" {
     var plugins: bifrost.Plugins = try .init(gpa, &.{}, .{});
     defer plugins.deinit();

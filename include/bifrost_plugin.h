@@ -457,7 +457,8 @@ typedef uint32_t bifrost_translate_result;
 /* Where a translation puts its packets. Only valid during the translate call that received it */
 typedef struct bifrost_packet_sink {
     void *context;
-    /* Room for one whole packet, header included, until commit or the next reserve. NULL once the call's budget is spent */
+    /* Room for one whole packet, header included, until commit or the next reserve.
+       Returns NULL if the packet exceeds the budget shared by all callbacks and both targets in this batch. */
     uint8_t *(*reserve)(void *context, size_t capacity) BIFROST_NOEXCEPT;
     /* Queues the first len reserved bytes: for the player in the adapter's protocol, for the backend in the native one */
     bifrost_status (*commit)(void *context, bifrost_packet_target target, size_t len) BIFROST_NOEXCEPT;

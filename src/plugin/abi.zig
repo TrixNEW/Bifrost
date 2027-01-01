@@ -443,7 +443,8 @@ pub const TranslateResult = enum(u32) { pass, handled, fail, _ };
 /// Where a translation puts its packets. Only valid during the `translate` call that received it.
 pub const PacketSink = extern struct {
     context: *anyopaque,
-    /// Room for one whole packet, header included, until `commit` or the next `reserve`. Null once the call's budget is spent.
+    /// Room for one whole packet, header included, until `commit` or the next `reserve`.
+    /// Returns null if the packet exceeds the budget shared by all callbacks and both targets in this batch.
     reserve: *const fn (context: *anyopaque, capacity: usize) callconv(.c) ?[*]u8,
     /// Queues the first `len` reserved bytes: for the player in the adapter's protocol, for the backend in the native one.
     commit: *const fn (context: *anyopaque, target: PacketTarget, len: usize) callconv(.c) Status,
